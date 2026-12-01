@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 from starlette.websockets import WebSocketDisconnect
 
+from tests.conftest import FakeRedis
+
 
 @pytest.fixture
 def test_engine():
@@ -40,8 +42,8 @@ def client(test_engine):
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
-    # Bypass Redis-based auth rate limiting in tests (no live Redis)
-    with patch("api.auth.is_rate_limited", return_value=False):
+    # Provide a FakeRedis so RateLimitMiddleware works without a live Redis
+    with patch("main.redis_client", FakeRedis()):
         c = TestClient(app)
         yield c
     app.dependency_overrides.clear()

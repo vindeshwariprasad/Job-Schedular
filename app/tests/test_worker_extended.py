@@ -29,6 +29,7 @@ class TestPublishUpdate:
         execution.started_at = datetime.now(UTC)
         execution.finished_at = datetime.now(UTC)
         execution.error = None
+        execution.trace_id = None
 
         job = MagicMock()
         job.user_id = 42
@@ -48,6 +49,7 @@ class TestPublishUpdate:
         execution.started_at = datetime(2024, 1, 1, tzinfo=UTC)
         execution.finished_at = None
         execution.error = "Some error"
+        execution.trace_id = "abc-123"
 
         job = MagicMock()
         job.user_id = 10
@@ -72,6 +74,7 @@ class TestPublishUpdate:
         execution.started_at = None
         execution.finished_at = None
         execution.error = None
+        execution.trace_id = None
 
         job = MagicMock()
         job.user_id = 1
@@ -92,6 +95,7 @@ class TestPublishUpdate:
         execution.started_at = None
         execution.finished_at = None
         execution.error = None
+        execution.trace_id = None
 
         job = MagicMock()
         job.user_id = 1
