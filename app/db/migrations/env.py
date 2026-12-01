@@ -24,6 +24,8 @@ def get_database_url():
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError("DATABASE_URL not set")
+    # Alembic runs synchronously — swap asyncpg for psycopg2
+    url = url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
     return url
 
 
