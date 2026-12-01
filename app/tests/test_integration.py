@@ -20,6 +20,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.conftest import FakeRedis
+
 # ── Fixtures ─────────────────────────────────────────
 
 @pytest.fixture
@@ -67,8 +69,8 @@ def app_client(integration_db):
         yield SyncToAsyncSessionWrapper(integration_db)
 
     app.dependency_overrides[get_db] = override_get_db
-    # Bypass Redis-based auth rate limiting in integration tests (no live Redis)
-    with patch("api.auth.is_rate_limited", return_value=False):
+    # Provide a FakeRedis so RateLimitMiddleware works without a live Redis
+    with patch("main.redis_client", FakeRedis()):
         client = TestClient(app)
         yield client
     app.dependency_overrides.clear()
