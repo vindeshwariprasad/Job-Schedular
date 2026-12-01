@@ -1,4 +1,5 @@
 import json
+import uuid
 
 from constants import QUEUE_FAILED, queue_for_priority
 from db.models.dead_letter import DeadLetterJob
@@ -13,7 +14,7 @@ from utils.execution import generate_execution_id
 logger = get_logger("dlq_service")
 
 
-async def replay_dlq_execution(db: AsyncSession, execution_id: str):
+async def replay_dlq_execution(db: AsyncSession, execution_id: str, trace_id: str | None = None):
     result = await db.execute(
         select(DeadLetterJob).where(DeadLetterJob.execution_id == execution_id)
     )
@@ -56,6 +57,7 @@ async def replay_dlq_execution(db: AsyncSession, execution_id: str):
     execution = Execution(
         job_id=dlq.job_id,
         execution_id=new_execution_id,
+        trace_id=trace_id or str(uuid.uuid4()),
         status=ExecutionStatus.PENDING,
         attempt=1,
     )
@@ -67,6 +69,7 @@ async def replay_dlq_execution(db: AsyncSession, execution_id: str):
     payload = json.dumps({
         "execution_id": new_execution_id,
         "job_id": dlq.job_id,
+        "trace_id": execution.trace_id,
     })
 
     redis_client.lpush(target_queue, payload)

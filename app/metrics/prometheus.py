@@ -107,6 +107,19 @@ circuit_breaker_rejections_total = Counter(
 )
 
 # -----------------------------
+# API Rate Limiting
+# -----------------------------
+api_rate_limit_rejections_total = Counter(
+    "api_rate_limit_rejections_total",
+    "API requests rejected by per-user/IP rate limiting (429)",
+)
+
+api_rate_limit_redis_failures_total = Counter(
+    "api_rate_limit_redis_failures_total",
+    "API rate limit checks that failed due to Redis unavailability (503)",
+)
+
+# -----------------------------
 # Backpressure
 # -----------------------------
 scheduler_backpressure_active = Gauge(

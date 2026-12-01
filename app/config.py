@@ -17,3 +17,14 @@ CIRCUIT_MAX_OPEN_RETRIES: int = int(os.getenv("CIRCUIT_MAX_OPEN_RETRIES", 10))
 # Backpressure
 BACKPRESSURE_WARN_THRESHOLD: int = int(os.getenv("BACKPRESSURE_WARN_THRESHOLD", 1000))
 BACKPRESSURE_CRITICAL_THRESHOLD: int = int(os.getenv("BACKPRESSURE_CRITICAL_THRESHOLD", 5000))
+
+# API rate limiting (per-user, sliding window)
+API_RATE_LIMIT: int = int(os.getenv("API_RATE_LIMIT", 100))
+API_RATE_WINDOW: int = int(os.getenv("API_RATE_WINDOW", 60))
+
+# Auth rate limiting (per-IP, sliding window)
+AUTH_RATE_LIMIT: int = int(os.getenv("AUTH_RATE_LIMIT", 20))
+AUTH_RATE_WINDOW: int = int(os.getenv("AUTH_RATE_WINDOW", 120))
+
+# Reverse proxy trust (0 = direct connection, N = number of trusted proxies)
+TRUSTED_PROXY_COUNT: int = int(os.getenv("TRUSTED_PROXY_COUNT", 0))

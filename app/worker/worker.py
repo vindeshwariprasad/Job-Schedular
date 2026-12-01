@@ -69,6 +69,7 @@ def _publish_update(redis: Redis, execution: Execution, job: Job) -> None:
         "started_at": execution.started_at.isoformat() if execution.started_at else None,
         "finished_at": execution.finished_at.isoformat() if execution.finished_at else None,
         "error": execution.error,
+        "trace_id": execution.trace_id,
     })
     try:
         redis.publish(PUBSUB_CHANNEL, message)
@@ -140,13 +141,14 @@ def handle_task(task: str | bytes) -> None:
 
         payload = json.loads(task)
         execution_id: str = payload["execution_id"]
+        trace_id: str | None = payload.get("trace_id")
 
         try:
-            process_execution(db, redis_client, execution_id)
+            process_execution(db, redis_client, execution_id, trace_id=trace_id)
         except Exception as e:
             logger.error(
                 "Worker error: %s", e,
-                extra={"execution_id": execution_id},
+                extra={"execution_id": execution_id, "trace_id": trace_id},
             )
             # Push back to medium queue as safe default (no DB lookup on error path)
             redis_client.lpush(QUEUE_READY_MEDIUM, task)
@@ -204,7 +206,7 @@ def worker_loop(redis: Redis) -> None:
 # ----------------------------
 # Execution processing
 # ----------------------------
-def process_execution(db: Session, redis: Redis, execution_id: str) -> None:
+def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: str | None = None) -> None:
     running_executions.inc()
     start_time = time.time()
 
@@ -219,11 +221,17 @@ def process_execution(db: Session, redis: Redis, execution_id: str) -> None:
         running_executions.dec()
         return
 
+    # Fallback: if trace_id not in queue payload (old messages), read from DB
+    if trace_id is None:
+        trace_id = execution.trace_id
+
+    log_ctx = {"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": trace_id}
+
     if execution.status != ExecutionStatus.PENDING:
         logger.info(
             "Skipping execution, current_state=%s",
             execution.status,
-            extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+            extra=log_ctx,
         )
         running_executions.dec()
         return
@@ -250,6 +258,7 @@ def process_execution(db: Session, redis: Redis, execution_id: str) -> None:
             json.dumps({
                 "execution_id": execution.execution_id,
                 "job_id": job.id,
+                "trace_id": trace_id,
             }),
         )
         running_executions.dec()
@@ -334,13 +343,13 @@ def process_execution(db: Session, redis: Redis, execution_id: str) -> None:
             logger.info(
                 "Unblocked %d child execution(s) after job %d succeeded",
                 unblocked, job.id,
-                extra={"execution_id": execution.execution_id, "job_id": job.id},
+                extra=log_ctx,
             )
     except Exception as e:
         logger.error(
             "Failed to unblock children after job %d succeeded: %s",
             job.id, e,
-            extra={"execution_id": execution.execution_id, "job_id": job.id},
+            extra=log_ctx,
         )
 
 
@@ -399,7 +408,7 @@ def handle_failure(
             logger.warning(
                 "Execution moved to DLQ: circuit open after %d retries",
                 circuit_retries,
-                extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+                extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
             )
             return
 
@@ -413,7 +422,7 @@ def handle_failure(
         logger.info(
             "Circuit open, re-enqueuing (circuit_retry %d/%d)",
             circuit_retries, CIRCUIT_MAX_OPEN_RETRIES,
-            extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+            extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
         )
 
         redis.lpush(
@@ -421,6 +430,7 @@ def handle_failure(
             json.dumps({
                 "execution_id": execution.execution_id,
                 "job_id": execution.job_id,
+                "trace_id": execution.trace_id,
             }),
         )
         return
@@ -456,7 +466,7 @@ def handle_failure(
         logger.warning(
             "Execution moved to DLQ after %d attempts: %s",
             execution.attempt, str(error),
-            extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+            extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
         )
         return
 
@@ -464,7 +474,7 @@ def handle_failure(
     logger.warning(
         "Execution failed (attempt %d/%d): %s",
         execution.attempt, max_retries, str(error),
-        extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+        extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
     )
     execution.status = ExecutionStatus.PENDING
     db.commit()
@@ -480,5 +490,6 @@ def handle_failure(
         json.dumps({
             "execution_id": execution.execution_id,
             "job_id": execution.job_id,
+            "trace_id": execution.trace_id,
         }),
     )

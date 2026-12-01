@@ -9,45 +9,171 @@ from api import auth, jobs, schedules
 from api import metrics as worker_metrics_api
 from api.admin_dlq import router as admin_dlq_router
 from auth import decode_token
+from config import API_RATE_LIMIT, API_RATE_WINDOW, AUTH_RATE_LIMIT, AUTH_RATE_WINDOW, TRUSTED_PROXY_COUNT
 from db.session import async_engine
 from fastapi import APIRouter, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from metrics.prometheus import redis_up
+from logging_config import get_logger
+from metrics.prometheus import (
+    api_rate_limit_redis_failures_total,
+    api_rate_limit_rejections_total,
+    redis_up,
+)
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from queues.rate_limiter import check_rate_limit
 from queues.redis_client import redis_client
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware
 from websocket.connection_manager import manager as ws_manager
 from websocket.redis_listener import listen_to_execution_updates
 
-logger = logging.getLogger("uvicorn.error")
+logger = get_logger("api.main")
+_uvicorn_logger = logging.getLogger("uvicorn.error")
+
+# ─── Paths that bypass rate limiting ──────────
+_SKIP_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
+_AUTH_PATHS = frozenset({"/api/v1/auth/login", "/api/v1/auth/register"})
+
+
+# ─── Helpers ──────────────────────────────────
+def _validate_uuid(value: str) -> str:
+    """Return *value* if it is a valid UUID, otherwise generate a new one."""
+    try:
+        uuid.UUID(value)
+        return value
+    except (ValueError, AttributeError):
+        return str(uuid.uuid4())
+
+
+def _get_client_ip(request: Request) -> str:
+    """Extract the real client IP, respecting trusted proxies."""
+    if TRUSTED_PROXY_COUNT > 0:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            parts = [p.strip() for p in forwarded.split(",")]
+            idx = max(0, len(parts) - TRUSTED_PROXY_COUNT - 1)
+            return parts[idx]
+    return request.client.host if request.client else "unknown"
 
 
 # ─── Correlation ID Middleware ────────────────
 class CorrelationIDMiddleware(BaseHTTPMiddleware):
-    """Injects a unique X-Request-ID into every request/response for distributed tracing."""
+    """Injects a validated UUID X-Request-ID into every request/response."""
 
     async def dispatch(self, request: Request, call_next):
-        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+        raw_id = request.headers.get("X-Request-ID", "")
+        request_id = _validate_uuid(raw_id) if raw_id else str(uuid.uuid4())
         request.state.request_id = request_id
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response
 
 
+# ─── Rate Limit Middleware ────────────────────
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    """
+    Per-user (authenticated) or per-IP (auth endpoints) rate limiting.
+
+    Injects ``X-RateLimit-*`` headers on every API response.
+    Returns 429 when quota exhausted, 503 when Redis unreachable.
+    Fails open on unexpected middleware errors.
+    """
+
+    async def dispatch(self, request: Request, call_next):  # noqa: C901
+        path = request.url.path
+
+        # Skip non-API paths
+        if path in _SKIP_PATHS or path.startswith("/ws/"):
+            return await call_next(request)
+
+        try:
+            return await self._rate_limited_dispatch(request, call_next, path)
+        except Exception as exc:
+            # Fail-open: middleware bug should not break the API
+            logger.error("RateLimitMiddleware unexpected error: %s", exc, exc_info=True)
+            return await call_next(request)
+
+    async def _rate_limited_dispatch(
+        self, request: Request, call_next, path: str,
+    ) -> Response:
+        # Determine rate limit key and parameters
+        if path in _AUTH_PATHS:
+            client_ip = _get_client_ip(request)
+            rl_key = f"api_rate:ip:{client_ip}"
+            rl_limit = AUTH_RATE_LIMIT
+            rl_window = AUTH_RATE_WINDOW
+            identity = client_ip
+        else:
+            # Authenticated endpoint — extract user_id from JWT
+            auth_header = request.headers.get("Authorization", "")
+            if not auth_header.startswith("Bearer "):
+                return await call_next(request)
+            token = auth_header[7:]
+            user_id = decode_token(token)
+            if user_id is None:
+                return await call_next(request)
+            rl_key = f"api_rate:user:{user_id}"
+            rl_limit = API_RATE_LIMIT
+            rl_window = API_RATE_WINDOW
+            identity = f"user:{user_id}"
+
+        # Check rate limit via Redis
+        try:
+            result = await asyncio.to_thread(
+                check_rate_limit, redis_client, rl_key, rl_limit, rl_window,
+            )
+        except (ConnectionError, TimeoutError, RedisError) as exc:
+            api_rate_limit_redis_failures_total.inc()
+            logger.error("Redis unavailable for API rate limiting: %s", exc, exc_info=True)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error_code": "SERVICE_UNAVAILABLE",
+                    "detail": "Rate limiting service temporarily unavailable.",
+                },
+                headers={"Retry-After": "30"},
+            )
+
+        # Rate limited → 429
+        if not result.allowed:
+            api_rate_limit_rejections_total.inc()
+            logger.warning(
+                "Rate limit exceeded for %s on %s %s",
+                identity, request.method, path,
+            )
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error_code": "RATE_LIMITED",
+                    "detail": "Too many requests. Please try again later.",
+                },
+                headers={
+                    "X-RateLimit-Limit": str(result.limit),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(result.reset_at),
+                    "Retry-After": str(rl_window),
+                },
+            )
+
+        # Allowed — call downstream and inject headers
+        response = await call_next(request)
+        response.headers["X-RateLimit-Limit"] = str(result.limit)
+        response.headers["X-RateLimit-Remaining"] = str(result.remaining)
+        response.headers["X-RateLimit-Reset"] = str(result.reset_at)
+        return response
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: launch Redis pub/sub listener for WebSocket broadcasts
     task = asyncio.create_task(listen_to_execution_updates())
-    logger.info("Started Redis pub/sub listener for WebSocket updates")
+    _uvicorn_logger.info("Started Redis pub/sub listener for WebSocket updates")
     yield
-    # Shutdown: cancel the listener and dispose async engine
     task.cancel()
     await async_engine.dispose()
 
 
-# \app> python -m uvicorn main:app --reload
 app = FastAPI(
     lifespan=lifespan,
     title="Job Scheduler API",
@@ -75,7 +201,15 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+    expose_headers=[
+        "X-Request-ID",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "Retry-After",
+    ],
 )
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(CorrelationIDMiddleware)
 
 
@@ -85,16 +219,15 @@ async def global_exception_handler(request: Request, exc: Exception):
     from fastapi.exceptions import HTTPException as FastAPIHTTPException
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
-    # Let FastAPI handle its own HTTP exceptions (404, 409, 422, etc.)
     if isinstance(exc, (FastAPIHTTPException, StarletteHTTPException)):
         raise exc
 
     request_id = getattr(request.state, "request_id", "unknown")
-    logger.error(
+    _uvicorn_logger.error(
         "Unhandled error on %s %s [request_id=%s]: %s",
         request.method, request.url.path, request_id, exc,
     )
-    logger.debug(traceback.format_exc())
+    _uvicorn_logger.debug(traceback.format_exc())
     return JSONResponse(
         status_code=500,
         content={
@@ -152,7 +285,7 @@ async def websocket_executions(websocket: WebSocket, token: str = Query(...)):
     await ws_manager.connect(user_id, websocket)
     try:
         while True:
-            await websocket.receive_text()  # keep connection alive
+            await websocket.receive_text()
     except WebSocketDisconnect:
         await ws_manager.disconnect(user_id, websocket)
 

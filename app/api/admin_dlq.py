@@ -13,7 +13,7 @@ from db.models.execution import Execution, ExecutionStatus
 from db.models.job import Job
 from db.models.user import User
 from db.session import get_db
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from queues.redis_client import redis_client
 from services.dlq_service import replay_dlq_execution
 from sqlalchemy import case, func, select
@@ -152,11 +152,13 @@ async def list_dlq(
 @router.post("/{execution_id}/replay")
 async def replay_dlq(
     execution_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    trace_id = getattr(request.state, "request_id", None)
     try:
-        return await replay_dlq_execution(db, execution_id)
+        return await replay_dlq_execution(db, execution_id, trace_id=trace_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
 

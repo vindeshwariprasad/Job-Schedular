@@ -24,6 +24,7 @@ class Execution(Base):
     job_id = Column(Integer, ForeignKey("jobs.id"), nullable=False)
 
     execution_id = Column(String(36), nullable=False)
+    trace_id = Column(String(36), nullable=True, index=True)
     status = Column(String(20), nullable=False)  # pending, running, success, failed
     attempt = Column(Integer, default=1)
 

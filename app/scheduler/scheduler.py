@@ -1,5 +1,6 @@
 import json
 import random
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from config import VISIBILITY_TIMEOUT
@@ -76,9 +77,11 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
 
         if parents_ok:
             # Normal flow: PENDING execution
+            trace_id = str(uuid.uuid4())
             execution = Execution(
                 job_id=schedule.job_id,
                 execution_id=execution_id,
+                trace_id=trace_id,
                 status=ExecutionStatus.PENDING,
                 attempt=1,
             )
@@ -102,14 +105,17 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
                 json.dumps({
                     "execution_id": execution_id,
                     "job_id": schedule.job_id,
+                    "trace_id": trace_id,
                 }),
                 schedule.job_id,
             ))
         else:
             # Dependencies not satisfied: BLOCKED execution
+            trace_id = str(uuid.uuid4())
             execution = Execution(
                 job_id=schedule.job_id,
                 execution_id=execution_id,
+                trace_id=trace_id,
                 status=ExecutionStatus.BLOCKED,
                 attempt=1,
             )
@@ -190,6 +196,7 @@ def recover_orphaned_executions(db: Session) -> None:
         payload = json.dumps({
             "execution_id": execution.execution_id,
             "job_id": execution.job_id,
+            "trace_id": execution.trace_id,
         })
         redis_client.lrem(QUEUE_PROCESSING, 0, payload)
         job = jobs.get(execution.job_id)
@@ -223,6 +230,7 @@ def recover_orphaned_executions(db: Session) -> None:
                     json.dumps({
                         "execution_id": execution.execution_id,
                         "job_id": execution.job_id,
+                        "trace_id": execution.trace_id,
                     }),
                 )
 

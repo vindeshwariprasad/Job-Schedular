@@ -16,7 +16,7 @@ class JSONFormatter(logging.Formatter):
         }
 
         # Attach correlation fields if present
-        for field in ("execution_id", "job_id", "schedule_id"):
+        for field in ("execution_id", "job_id", "schedule_id", "trace_id"):
             value = getattr(record, field, None)
             if value is not None:
                 log_entry[field] = value

@@ -110,6 +110,7 @@ export const mockExecutions = {
       attempt: 1,
       started_at: "2024-01-01T10:00:00Z",
       finished_at: "2024-01-01T10:00:05Z",
+      trace_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
     },
     {
       execution_id: "exec-5555-6666-7777-888888888888",
@@ -118,6 +119,7 @@ export const mockExecutions = {
       attempt: 3,
       started_at: "2024-01-01T11:00:00Z",
       finished_at: "2024-01-01T11:00:10Z",
+      trace_id: "11111111-2222-3333-4444-555555555555",
     },
     {
       execution_id: "exec-aaaa-bbbb-cccc-dddddddddddd",
@@ -126,6 +128,7 @@ export const mockExecutions = {
       attempt: 1,
       started_at: null,
       finished_at: null,
+      trace_id: null,
     },
     {
       execution_id: "exec-eeee-ffff-0000-111111111111",
@@ -134,6 +137,7 @@ export const mockExecutions = {
       attempt: 1,
       started_at: "2024-01-01T12:00:00Z",
       finished_at: null,
+      trace_id: "ffffffff-0000-1111-2222-333333333333",
     },
   ],
   total: 4,
