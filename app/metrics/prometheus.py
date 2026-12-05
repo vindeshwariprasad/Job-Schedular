@@ -126,3 +126,38 @@ scheduler_backpressure_active = Gauge(
     "scheduler_backpressure_active",
     "Whether scheduler backpressure is active (1 = throttled, 0 = normal)",
 )
+
+# -----------------------------
+# SLI: Schedule Timeliness
+# -----------------------------
+sli_schedule_delay_seconds = Histogram(
+    "sli_schedule_delay_seconds",
+    "Delay between scheduled time and actual execution creation (seconds)",
+    buckets=(0.5, 1, 2, 5, 10, 15, 30, 60, 120),
+)
+
+# -----------------------------
+# Synthetic Canary
+# -----------------------------
+canary_success_total = Counter(
+    "canary_success_total",
+    "Total number of successful canary executions",
+)
+
+canary_failure_total = Counter(
+    "canary_failure_total",
+    "Total number of failed canary executions",
+)
+
+canary_latency_seconds = Histogram(
+    "canary_latency_seconds",
+    "End-to-end canary pipeline latency in seconds",
+    buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60),
+)
+
+canary_healthy = Gauge(
+    "canary_healthy",
+    "Whether the canary pipeline is healthy (1 = healthy, 0 = unhealthy)",
+)
+# Default to healthy on startup (optimistic)
+canary_healthy.set(1)

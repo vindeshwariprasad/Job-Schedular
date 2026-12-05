@@ -28,3 +28,13 @@ AUTH_RATE_WINDOW: int = int(os.getenv("AUTH_RATE_WINDOW", 120))
 
 # Reverse proxy trust (0 = direct connection, N = number of trusted proxies)
 TRUSTED_PROXY_COUNT: int = int(os.getenv("TRUSTED_PROXY_COUNT", 0))
+
+# SLI/SLO targets
+SLO_SUCCESS_RATE_TARGET: float = float(os.getenv("SLO_SUCCESS_RATE_TARGET", 0.999))
+SLO_LATENCY_P99_TARGET: float = float(os.getenv("SLO_LATENCY_P99_TARGET", 5.0))
+SLO_TIMELINESS_TARGET: float = float(os.getenv("SLO_TIMELINESS_TARGET", 0.999))
+SLO_TIMELINESS_THRESHOLD_SECONDS: float = float(os.getenv("SLO_TIMELINESS_THRESHOLD_SECONDS", 30.0))
+
+# Synthetic canary jobs
+CANARY_INTERVAL_SECONDS: int = int(os.getenv("CANARY_INTERVAL_SECONDS", 300))
+CANARY_FAILURE_THRESHOLD: int = int(os.getenv("CANARY_FAILURE_THRESHOLD", 3))

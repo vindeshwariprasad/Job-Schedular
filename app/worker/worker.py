@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 from config import (
     BASE_RETRY_DELAY,
+    CANARY_FAILURE_THRESHOLD,
     CIRCUIT_MAX_OPEN_RETRIES,
     JOB_EXECUTION_TIMEOUT,
     MAX_RETRIES,
@@ -34,6 +35,10 @@ from db.models.retry_policy import RetryPolicy
 from db.session import SessionLocal
 from logging_config import get_logger
 from metrics.prometheus import (
+    canary_failure_total,
+    canary_healthy,
+    canary_latency_seconds,
+    canary_success_total,
     job_dlq_total,
     job_execution_duration,
     job_executions_total,
@@ -56,6 +61,7 @@ from worker.executor import execute_job
 logger = get_logger("worker")
 
 PUBSUB_CHANNEL = "execution:updates"
+CANARY_STATUS_KEY = "canary:status"
 
 
 def _publish_update(redis: Redis, execution: Execution, job: Job) -> None:
@@ -75,6 +81,65 @@ def _publish_update(redis: Redis, execution: Execution, job: Job) -> None:
         redis.publish(PUBSUB_CHANNEL, message)
     except Exception as e:
         logger.error("Failed to publish execution update: %s", e)
+
+# ----------------------------
+# Canary processing (no DB)
+# ----------------------------
+def _process_canary(redis: Redis, payload: dict) -> None:
+    """Process a synthetic canary payload. Updates Redis health status and Prometheus counters.
+
+    No database rows are created or read. The canary validates that the
+    scheduler → queue → worker pipeline is functioning end-to-end.
+    """
+    canary_id = payload.get("canary_id", "unknown")
+    injected_at = payload.get("injected_at", 0)
+
+    try:
+        latency = time.time() - injected_at
+        canary_latency_seconds.observe(latency)
+        canary_success_total.inc()
+
+        # Reset consecutive failures and mark healthy
+        redis.hset(CANARY_STATUS_KEY, mapping={
+            "consecutive_failures": "0",
+            "last_success_at": str(time.time()),
+        })
+        canary_healthy.set(1)
+
+        logger.info(
+            "Canary succeeded, latency=%.3fs",
+            latency,
+            extra={"canary_id": canary_id},
+        )
+    except Exception as e:
+        _record_canary_failure(redis, canary_id, e)
+
+
+def _record_canary_failure(redis: Redis, canary_id: str, error: Exception) -> None:
+    """Record a canary failure and flip the health gauge if threshold is breached."""
+    canary_failure_total.inc()
+
+    try:
+        failures = redis.hincrby(CANARY_STATUS_KEY, "consecutive_failures", 1)
+    except Exception:
+        # If Redis itself is down, we can't track — just log
+        logger.error("Canary failed and Redis unavailable for tracking: %s", error)
+        return
+
+    if failures >= CANARY_FAILURE_THRESHOLD:
+        canary_healthy.set(0)
+        logger.critical(
+            "Canary UNHEALTHY: %d consecutive failures (threshold=%d)",
+            failures, CANARY_FAILURE_THRESHOLD,
+            extra={"canary_id": canary_id},
+        )
+    else:
+        logger.warning(
+            "Canary failed (%d/%d): %s",
+            failures, CANARY_FAILURE_THRESHOLD, error,
+            extra={"canary_id": canary_id},
+        )
+
 
 # ----------------------------
 # Graceful shutdown
@@ -134,12 +199,25 @@ def _pick_queue_order() -> list[str]:
 # ----------------------------
 def handle_task(task: str | bytes) -> None:
     """Process a single task in its own thread with its own DB session."""
+    if isinstance(task, bytes):
+        task = task.decode("utf-8")
+
+    payload = json.loads(task)
+
+    # --- Canary detection: skip DB entirely ---
+    if payload.get("type") == "canary":
+        try:
+            _process_canary(redis_client, payload)
+        except Exception as e:
+            canary_id = payload.get("canary_id", "unknown")
+            _record_canary_failure(redis_client, canary_id, e)
+        finally:
+            redis_client.lrem(QUEUE_PROCESSING, 1, task)
+        return
+
+    # --- Normal job execution ---
     db = SessionLocal()
     try:
-        if isinstance(task, bytes):
-            task = task.decode("utf-8")
-
-        payload = json.loads(task)
         execution_id: str = payload["execution_id"]
         trace_id: str | None = payload.get("trace_id")
 

@@ -14,6 +14,7 @@ from db.models.job import Job
 from db.models.user import User
 from db.session import get_db
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from metrics.slo import compute_slo_report
 from queues.redis_client import redis_client
 from services.dlq_service import replay_dlq_execution
 from sqlalchemy import case, func, select
@@ -90,6 +91,15 @@ async def global_stats(
         "failed": failed,
         "dlq": dlq_count,
     }
+
+
+@router.get("/slo")
+async def slo_report(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return SLI/SLO compliance report across 24h, 7d, 30d windows with error budget."""
+    return await compute_slo_report(db)
 
 
 @router.get("/execution-history")
