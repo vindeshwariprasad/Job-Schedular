@@ -1,11 +1,13 @@
+import json
 import os
 import signal
 import socket
 import sys
 import time
+import uuid
 
-from config import BACKPRESSURE_CRITICAL_THRESHOLD, BACKPRESSURE_WARN_THRESHOLD
-from constants import ALL_READY_QUEUES
+from config import BACKPRESSURE_CRITICAL_THRESHOLD, BACKPRESSURE_WARN_THRESHOLD, CANARY_INTERVAL_SECONDS
+from constants import ALL_READY_QUEUES, QUEUE_READY_MEDIUM
 from db.session import SessionLocal
 from logging_config import get_logger
 from metrics.prometheus import scheduler_backpressure_active, scheduler_is_leader
@@ -97,6 +99,26 @@ def _check_backpressure(redis, backpressure_was_active: bool) -> tuple[bool, flo
     return False, None
 
 
+def _inject_canary(redis) -> None:
+    """Inject a synthetic canary payload into the medium-priority queue.
+
+    The canary is a lightweight payload with ``"type": "canary"`` that the
+    worker detects and processes without touching the database. It measures
+    end-to-end pipeline health (scheduler → queue → worker).
+    """
+    canary_id = str(uuid.uuid4())
+    payload = json.dumps({
+        "type": "canary",
+        "canary_id": canary_id,
+        "injected_at": time.time(),
+    })
+    try:
+        redis.lpush(QUEUE_READY_MEDIUM, payload)
+        logger.info("Canary injected", extra={"canary_id": canary_id})
+    except Exception as e:
+        logger.error("Failed to inject canary: %s", e)
+
+
 def start_scheduler(redis=None):
     r = redis or redis_client
 
@@ -127,6 +149,7 @@ def start_scheduler(redis=None):
 
         sleep_seconds = MIN_SLEEP
         last_recovery = time.monotonic()
+        last_canary = 0.0  # inject on first cycle
         backpressure_active = False
 
         while not SHUTDOWN:
@@ -135,6 +158,12 @@ def start_scheduler(redis=None):
                 logger.warning("Lost leader lock, returning to standby")
                 scheduler_is_leader.set(0)
                 break
+
+            # --- Canary injection (BEFORE backpressure gate) ---
+            now_mono = time.monotonic()
+            if now_mono - last_canary >= CANARY_INTERVAL_SECONDS:
+                _inject_canary(r)
+                last_canary = now_mono
 
             # --- Backpressure gate ---
             bp_active, bp_sleep = _check_backpressure(r, backpressure_active)

@@ -18,6 +18,7 @@ from logging_config import get_logger
 from metrics.prometheus import (
     api_rate_limit_redis_failures_total,
     api_rate_limit_rejections_total,
+    canary_healthy,
     redis_up,
 )
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -241,7 +242,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ─── Health Check ──────────────────────────────
 @app.get("/health", tags=["monitoring"])
 async def health_check():
-    checks = {"status": "healthy", "postgres": "up", "redis": "up"}
+    checks = {"status": "healthy", "postgres": "up", "redis": "up", "canary": "healthy"}
     is_healthy = True
 
     try:
@@ -257,6 +258,11 @@ async def health_check():
     except Exception:
         checks["redis"] = "down"
         redis_up.set(0)
+        is_healthy = False
+
+    # Canary pipeline health (gauge: 1=healthy, 0=unhealthy)
+    if canary_healthy._value.get() == 0:
+        checks["canary"] = "unhealthy"
         is_healthy = False
 
     if not is_healthy:

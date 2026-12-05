@@ -1,7 +1,7 @@
 from enum import StrEnum
 
 from db.base import Base
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.sql import func
 
 
@@ -27,6 +27,8 @@ class Execution(Base):
     trace_id = Column(String(36), nullable=True, index=True)
     status = Column(String(20), nullable=False)  # pending, running, success, failed
     attempt = Column(Integer, default=1)
+
+    schedule_delay_seconds = Column(Float, nullable=True)
 
     started_at = Column(DateTime(timezone=True))
     finished_at = Column(DateTime(timezone=True))

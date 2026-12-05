@@ -15,6 +15,7 @@ from db.models.job import Job
 from db.models.job_dependency import JobDependency
 from db.models.schedule import Schedule, ScheduleStatus
 from logging_config import get_logger
+from metrics.prometheus import sli_schedule_delay_seconds
 from queues.redis_client import redis_client
 from services.dependency_service import check_parents_satisfied
 from sqlalchemy.orm import Session
@@ -78,11 +79,21 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
         if parents_ok:
             # Normal flow: PENDING execution
             trace_id = str(uuid.uuid4())
+
+            # Compute schedule delay: how late the scheduler picked this up
+            # Handle timezone-naive datetimes from SQLite (production uses UTC-aware)
+            next_run = schedule.next_run_at
+            if next_run.tzinfo is None:
+                next_run = next_run.replace(tzinfo=UTC)
+            delay = max(0.0, (now - next_run).total_seconds())
+            sli_schedule_delay_seconds.observe(delay)
+
             execution = Execution(
                 job_id=schedule.job_id,
                 execution_id=execution_id,
                 trace_id=trace_id,
                 status=ExecutionStatus.PENDING,
+                schedule_delay_seconds=delay,
                 attempt=1,
             )
             db.add(execution)
