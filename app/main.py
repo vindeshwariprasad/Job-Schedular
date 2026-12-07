@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from api import auth, jobs, schedules
 from api import metrics as worker_metrics_api
 from api.admin_dlq import router as admin_dlq_router
+from api.admin_features import router as admin_features_router
+from api.admin_users import router as admin_users_router
 from auth import decode_token
 from config import API_RATE_LIMIT, API_RATE_WINDOW, AUTH_RATE_LIMIT, AUTH_RATE_WINDOW, TRUSTED_PROXY_COUNT
 from db.session import async_engine
@@ -168,6 +170,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Auto-promote ADMIN_EMAIL user on startup
+    from auth import promote_admin_on_startup
+    from db.session import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        await promote_admin_on_startup(session)
+
     task = asyncio.create_task(listen_to_execution_updates())
     _uvicorn_logger.info("Started Redis pub/sub listener for WebSocket updates")
     yield
@@ -303,4 +312,6 @@ v1.include_router(jobs.router)
 v1.include_router(schedules.router)
 v1.include_router(worker_metrics_api.router)
 v1.include_router(admin_dlq_router)
+v1.include_router(admin_users_router)
+v1.include_router(admin_features_router)
 app.include_router(v1)

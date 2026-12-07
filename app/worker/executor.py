@@ -6,6 +6,7 @@ from db.models.job import Job
 from logging_config import get_logger
 from queues.redis_client import redis_client
 from simpleeval import FeatureNotAvailable, NumberTooHigh, SimpleEval
+from utils.feature_flags import is_feature_enabled
 from worker.circuit_breaker import CircuitBreaker
 
 logger = get_logger("worker.executor")
@@ -67,9 +68,12 @@ def _execute_api_call(job: Job) -> dict:
     parsed = urlparse(url)
     endpoint = parsed.netloc or url
 
-    # Circuit breaker check (raises CircuitOpenError if open)
-    circuit = CircuitBreaker(endpoint, redis_client)
-    circuit.check()
+    cb_enabled = is_feature_enabled("CIRCUIT_BREAKER_ENABLED", redis_client)
+    circuit: CircuitBreaker | None = None
+    if cb_enabled:
+        # Circuit breaker check (raises CircuitOpenError if open)
+        circuit = CircuitBreaker(endpoint, redis_client)
+        circuit.check()
 
     logger.info(
         "Executing %s %s", method, url,
@@ -96,7 +100,8 @@ def _execute_api_call(job: Job) -> dict:
                 json=body if body else None,
             )
     except (httpx.ConnectError, httpx.TimeoutException) as e:
-        circuit.record_failure()
+        if circuit:
+            circuit.record_failure()
         raise RuntimeError(f"Connection failed for {url}: {e}") from e
 
     logger.info(
@@ -106,7 +111,8 @@ def _execute_api_call(job: Job) -> dict:
 
     if response.status_code >= 500:
         # Server error — record as circuit breaker failure
-        circuit.record_failure()
+        if circuit:
+            circuit.record_failure()
         raise RuntimeError(
             f"API call failed: {response.status_code} {response.text[:500]}"
         )
@@ -118,7 +124,8 @@ def _execute_api_call(job: Job) -> dict:
         )
 
     # Success — reset circuit breaker
-    circuit.record_success()
+    if circuit:
+        circuit.record_success()
     return {"status_code": response.status_code, "body": response.text[:1000]}
 
 

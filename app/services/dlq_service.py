@@ -7,6 +7,7 @@ from db.models.execution import Execution, ExecutionStatus
 from db.models.job import Job
 from logging_config import get_logger
 from queues.redis_client import redis_client
+from services.event_service import emit_event_async
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from utils.execution import generate_execution_id
@@ -63,6 +64,7 @@ async def replay_dlq_execution(db: AsyncSession, execution_id: str, trace_id: st
     )
 
     db.add(execution)
+    await emit_event_async(db, new_execution_id, "REPLAYED", {"old_execution_id": execution_id, "job_id": dlq.job_id})
     await db.delete(dlq)
     await db.commit()
 

@@ -97,10 +97,12 @@ class TestUserResponseSchema:
         user.id = 1
         user.username = "john"
         user.email = "john@example.com"
+        user.role = "USER"
         user.created_at = datetime.now(UTC)
         result = UserResponse.model_validate(user)
         assert result.id == 1
         assert result.username == "john"
+        assert result.role == "USER"
 
 
 # ── Token Schema ──────────────────────────────────

@@ -32,7 +32,12 @@ class UserResponse(BaseModel):
     id: int
     username: str
     email: str
+    role: str = "USER"
     created_at: datetime
+
+
+class RoleUpdate(BaseModel):
+    role: str = Field(..., pattern=r"^(ADMIN|USER|VIEWER)$")
 
 
 class Token(BaseModel):

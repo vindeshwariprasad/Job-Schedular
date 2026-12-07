@@ -1,8 +1,9 @@
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
-from db.models.user import User
+from db.models.user import User, UserRole, role_gte
 from db.session import get_db
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -77,3 +78,62 @@ def decode_token(token: str) -> int | None:
         return int(sub)
     except (JWTError, TypeError, ValueError):
         return None
+
+
+def require_role(minimum_role: str | UserRole) -> Callable:
+    """Return a FastAPI dependency that enforces a minimum role level.
+
+    Usage::
+
+        @router.get("/admin-only")
+        async def admin_endpoint(
+            current_user: User = Depends(require_role("ADMIN")),
+        ):
+            ...
+    """
+
+    async def _check(
+        current_user: User = Depends(get_current_user),
+    ) -> User:
+        if not role_gte(current_user.role, minimum_role):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
+        return current_user
+
+    return _check
+
+
+async def promote_admin_on_startup(db: AsyncSession) -> None:
+    """Auto-promote the user matching ``ADMIN_EMAIL`` env var to ADMIN role.
+
+    Called once during application startup.  If the user doesn't exist yet
+    (they haven't registered), this is a no-op — the next restart will
+    promote them.
+    """
+    from config import ADMIN_EMAIL
+    from logging_config import get_logger
+
+    logger = get_logger("auth.startup")
+
+    if not ADMIN_EMAIL:
+        return
+
+    result = await db.execute(select(User).where(User.email == ADMIN_EMAIL))
+    user = result.scalar_one_or_none()
+
+    if user is None:
+        logger.warning(
+            "ADMIN_EMAIL=%s not found in database, skipping promotion",
+            ADMIN_EMAIL,
+        )
+        return
+
+    if user.role == UserRole.ADMIN.value:
+        logger.info("User %s already has ADMIN role", ADMIN_EMAIL)
+        return
+
+    user.role = UserRole.ADMIN.value
+    await db.commit()
+    logger.info("Promoted user %s to ADMIN role", ADMIN_EMAIL)

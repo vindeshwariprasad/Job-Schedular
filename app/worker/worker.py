@@ -54,6 +54,7 @@ from metrics.prometheus import (
 from queues.rate_limiter import is_rate_limited
 from queues.redis_client import redis_client
 from redis import Redis
+from services.event_service import emit_event_sync
 from sqlalchemy.orm import Session
 from worker.circuit_breaker import CircuitOpenError
 from worker.executor import execute_job
@@ -329,6 +330,7 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
         window_seconds=RATE_LIMIT_WINDOW,
     ):
         execution.status = ExecutionStatus.PENDING
+        emit_event_sync(db, execution.execution_id, "RATE_LIMITED", {"job_id": job.id}, redis)
         db.commit()
 
         redis.lpush(
@@ -345,6 +347,7 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
     # Mark RUNNING (only after rate-limit passes)
     execution.status = ExecutionStatus.RUNNING
     execution.started_at = datetime.now(UTC)
+    emit_event_sync(db, execution.execution_id, "STARTED", {"job_id": job.id, "attempt": execution.attempt}, redis)
     db.commit()
     _publish_update(redis, execution, job)
 
@@ -404,6 +407,7 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
     # ----------------------------
     execution.status = ExecutionStatus.SUCCESS
     execution.finished_at = datetime.now(UTC)
+    emit_event_sync(db, execution.execution_id, "SUCCEEDED", {"job_id": job.id, "duration": round(time.time() - start_time, 3)}, redis)
     db.commit()
     _publish_update(redis, execution, job)
 
@@ -463,6 +467,8 @@ def handle_failure(
             execution.attempt += 1
             execution.error = f"Circuit open for {error.endpoint} after {circuit_retries} attempts"
             execution.status = ExecutionStatus.FAILED
+            emit_event_sync(db, execution.execution_id, "FAILED", {"error": execution.error, "reason": "circuit_open_exhausted"}, redis)
+            emit_event_sync(db, execution.execution_id, "DLQ", {"reason": "circuit_open_exhausted"}, redis)
             db.commit()
             _publish_update(redis, execution, job)
 
@@ -493,6 +499,7 @@ def handle_failure(
         # Re-enqueue without incrementing attempt
         execution.error = f"Circuit open for {error.endpoint} (circuit_retries={circuit_retries})"
         execution.status = ExecutionStatus.PENDING
+        emit_event_sync(db, execution.execution_id, "RETRYING", {"reason": "circuit_open", "circuit_retry": circuit_retries}, redis)
         db.commit()
         _publish_update(redis, execution, job)
         running_executions.dec()
@@ -519,6 +526,8 @@ def handle_failure(
     # FINAL FAILURE -> DLQ
     if execution.attempt > max_retries:
         execution.status = ExecutionStatus.FAILED
+        emit_event_sync(db, execution.execution_id, "FAILED", {"error": str(error), "attempt": execution.attempt}, redis)
+        emit_event_sync(db, execution.execution_id, "DLQ", {"reason": "max_retries_exhausted", "max_retries": max_retries}, redis)
         db.commit()
         _publish_update(redis, execution, job)
 
@@ -555,6 +564,7 @@ def handle_failure(
         extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
     )
     execution.status = ExecutionStatus.PENDING
+    emit_event_sync(db, execution.execution_id, "RETRYING", {"error": str(error), "attempt": execution.attempt, "max_retries": max_retries}, redis)
     db.commit()
     _publish_update(redis, execution, job)
 

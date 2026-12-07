@@ -18,6 +18,7 @@ from logging_config import get_logger
 from metrics.prometheus import sli_schedule_delay_seconds
 from queues.redis_client import redis_client
 from services.dependency_service import check_parents_satisfied
+from services.event_service import emit_event_sync
 from sqlalchemy.orm import Session
 from utils.execution import generate_execution_id
 
@@ -97,6 +98,7 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
                 attempt=1,
             )
             db.add(execution)
+            emit_event_sync(db, execution_id, "CREATED", {"job_id": schedule.job_id, "schedule_id": schedule.id, "trace_id": trace_id})
 
             # Track last run for observability
             schedule.last_run_at = now
@@ -131,6 +133,8 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
                 attempt=1,
             )
             db.add(execution)
+            emit_event_sync(db, execution_id, "CREATED", {"job_id": schedule.job_id, "schedule_id": schedule.id, "trace_id": trace_id})
+            emit_event_sync(db, execution_id, "BLOCKED", {"job_id": schedule.job_id, "reason": "dependencies_not_satisfied"})
 
             # Do NOT increment run_count (BLOCKED doesn't count toward max_runs)
             # But DO advance next_run_at so scheduler doesn't retry immediately

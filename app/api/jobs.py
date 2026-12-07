@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from auth import get_current_user
+from auth import get_current_user, require_role
 from db.models.dead_letter import DeadLetterJob
 from db.models.execution import Execution
 from db.models.job import Job
@@ -207,7 +207,7 @@ async def create_job(
     payload: JobCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ):
     # --- Idempotency check ---
@@ -393,7 +393,7 @@ async def delete_job(
     job_id: int,
     cascade: bool = Query(False),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     result = await db.execute(
         select(Job).where(Job.id == job_id, Job.user_id == current_user.id)
