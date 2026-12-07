@@ -1,6 +1,6 @@
 import json
 
-from auth import get_current_user
+from auth import get_current_user, require_role
 from constants import (
     QUEUE_FAILED,
     QUEUE_PROCESSING,
@@ -10,6 +10,7 @@ from constants import (
 )
 from db.models.dead_letter import DeadLetterJob
 from db.models.execution import Execution, ExecutionStatus
+from db.models.execution_event import ExecutionEvent
 from db.models.job import Job
 from db.models.user import User
 from db.session import get_db
@@ -69,7 +70,7 @@ async def user_stats(
 @router.get("/global-stats")
 async def global_stats(
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("ADMIN")),
 ):
     result = await db.execute(
         select(Execution.status, func.count(Execution.id))
@@ -96,7 +97,7 @@ async def global_stats(
 @router.get("/slo")
 async def slo_report(
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("ADMIN")),
 ):
     """Return SLI/SLO compliance report across 24h, 7d, 30d windows with error budget."""
     return await compute_slo_report(db)
@@ -164,7 +165,7 @@ async def replay_dlq(
     execution_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     trace_id = getattr(request.state, "request_id", None)
     try:
@@ -207,7 +208,7 @@ async def list_executions(
 
 
 @router.get("/queues")
-async def queue_stats(current_user: User = Depends(get_current_user)):
+async def queue_stats(current_user: User = Depends(require_role("ADMIN"))):
     high = redis_client.llen(QUEUE_READY_HIGH)
     med = redis_client.llen(QUEUE_READY_MEDIUM)
     low = redis_client.llen(QUEUE_READY_LOW)
@@ -222,7 +223,7 @@ async def queue_stats(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/queues/details")
-async def queue_details(current_user: User = Depends(get_current_user)):
+async def queue_details(current_user: User = Depends(require_role("ADMIN"))):
     """Return actual contents of all Redis queues."""
     def parse_queue(queue_name):
         items = redis_client.lrange(queue_name, 0, -1)
@@ -255,4 +256,55 @@ async def queue_details(current_user: User = Depends(get_current_user)):
             "count": redis_client.llen(QUEUE_FAILED),
             "items": parse_queue(QUEUE_FAILED),
         },
+    }
+
+
+@router.get("/executions/{execution_id}/events")
+async def get_execution_events(
+    execution_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return the event timeline for a specific execution.
+
+    User-scoped: regular users can only view events for their own executions.
+    ADMINs can view any execution's events.
+    """
+    from db.models.user import role_gte
+
+    # Verify the execution exists and belongs to the user (unless admin)
+    exec_result = await db.execute(
+        select(Execution).where(Execution.execution_id == execution_id)
+    )
+    execution = exec_result.scalar_one_or_none()
+    if execution is None:
+        raise HTTPException(status_code=404, detail="Execution not found")
+
+    if not role_gte(current_user.role, "ADMIN"):
+        job_result = await db.execute(
+            select(Job).where(Job.id == execution.job_id)
+        )
+        job = job_result.scalar_one_or_none()
+        if job is None or job.user_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to view this execution")
+
+    result = await db.execute(
+        select(ExecutionEvent)
+        .where(ExecutionEvent.execution_id == execution_id)
+        .order_by(ExecutionEvent.created_at.asc())
+    )
+    events = result.scalars().all()
+
+    import json as _json
+    return {
+        "execution_id": execution_id,
+        "events": [
+            {
+                "id": e.id,
+                "event_type": e.event_type,
+                "metadata": _json.loads(e.metadata_json) if e.metadata_json else None,
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+            }
+            for e in events
+        ],
     }

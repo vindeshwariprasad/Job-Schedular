@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from auth import get_current_user
+from auth import get_current_user, require_role
 from croniter import croniter
 from db.models.job import Job
 from db.models.schedule import Schedule, ScheduleStatus
@@ -29,7 +29,7 @@ async def create_schedule(
     job_id: int,
     payload: ScheduleCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     await _get_user_job(job_id, db, current_user)
 
@@ -80,7 +80,7 @@ async def get_schedule(
 async def pause_schedule(
     job_id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     await _get_user_job(job_id, db, current_user)
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
@@ -101,7 +101,7 @@ async def pause_schedule(
 async def resume_schedule(
     job_id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     await _get_user_job(job_id, db, current_user)
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
@@ -126,7 +126,7 @@ async def resume_schedule(
 async def delete_schedule(
     job_id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("USER")),
 ):
     await _get_user_job(job_id, db, current_user)
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))

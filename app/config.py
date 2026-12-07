@@ -38,3 +38,6 @@ SLO_TIMELINESS_THRESHOLD_SECONDS: float = float(os.getenv("SLO_TIMELINESS_THRESH
 # Synthetic canary jobs
 CANARY_INTERVAL_SECONDS: int = int(os.getenv("CANARY_INTERVAL_SECONDS", 300))
 CANARY_FAILURE_THRESHOLD: int = int(os.getenv("CANARY_FAILURE_THRESHOLD", 3))
+
+# RBAC
+ADMIN_EMAIL: str | None = os.getenv("ADMIN_EMAIL")

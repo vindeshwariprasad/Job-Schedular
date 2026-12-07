@@ -56,13 +56,27 @@ def client(test_db):
     app.dependency_overrides.clear()
 
 
-def _register(client, username="slouser", email="slo@example.com"):
+def _register_admin(client, username="slouser", email="slo@example.com"):
+    """Register a user and override get_current_user to return an ADMIN mock."""
+    from unittest.mock import MagicMock
+
+    from auth import get_current_user
+    from main import app
+
     resp = client.post("/api/v1/auth/register", json={
         "username": username,
         "email": email,
         "password": "TestPass1",
     })
-    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+    token = resp.json()["access_token"]
+    user_id = resp.json()["user"]["id"]
+
+    admin = MagicMock(spec=User)
+    admin.id = user_id
+    admin.role = "ADMIN"
+    app.dependency_overrides[get_current_user] = lambda: admin
+
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _create_job(test_db, user_id, name="SLOJob"):
@@ -103,7 +117,7 @@ class TestSLOEndpoint:
         assert resp.status_code in (401, 403)
 
     def test_returns_200_with_structure(self, client):
-        headers = _register(client)
+        headers = _register_admin(client)
         resp = client.get("/api/v1/admin/dlq/slo", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
@@ -114,7 +128,7 @@ class TestSLOEndpoint:
         assert "30d" in data["windows"]
 
     def test_empty_db_returns_null_values(self, client):
-        headers = _register(client)
+        headers = _register_admin(client)
         resp = client.get("/api/v1/admin/dlq/slo", headers=headers)
         data = resp.json()
         w = data["windows"]["24h"]
@@ -124,7 +138,7 @@ class TestSLOEndpoint:
         assert w["schedule_timeliness"]["current"] is None
 
     def test_error_budget_empty(self, client):
-        headers = _register(client)
+        headers = _register_admin(client)
         resp = client.get("/api/v1/admin/dlq/slo", headers=headers)
         data = resp.json()
         eb = data["error_budget"]
@@ -135,7 +149,7 @@ class TestSLOEndpoint:
 class TestSuccessRate:
 
     def test_all_success(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -152,7 +166,7 @@ class TestSuccessRate:
         assert sr["compliant"] is True
 
     def test_mixed_results(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -169,7 +183,7 @@ class TestSuccessRate:
         assert sr["failed"] == 2
 
     def test_excludes_non_terminal(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -188,7 +202,7 @@ class TestSuccessRate:
 class TestLatencyP99:
 
     def test_computes_p99(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -208,7 +222,7 @@ class TestLatencyP99:
         assert lat["current"] >= 99.0
 
     def test_no_completed_executions(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
         # Execution without started_at/finished_at
@@ -222,7 +236,7 @@ class TestLatencyP99:
 class TestTimeliness:
 
     def test_all_on_time(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -240,7 +254,7 @@ class TestTimeliness:
         assert tl["compliant"] is True
 
     def test_some_late(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -263,7 +277,7 @@ class TestTimeliness:
         assert tl["current"] == 0.6
 
     def test_ignores_null_delays(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -283,7 +297,7 @@ class TestTimeliness:
 class TestErrorBudget:
 
     def test_budget_calculation(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 
@@ -302,7 +316,7 @@ class TestErrorBudget:
         assert eb["exhausted"] is True
 
     def test_budget_not_exhausted(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         user = test_db.query(User).first()
         job = _create_job(test_db, user.id)
 

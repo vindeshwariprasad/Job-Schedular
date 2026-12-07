@@ -682,10 +682,23 @@ class TestStatsEndpoints:
         assert data["dlq"] == 0
 
     def test_global_stats(self, app_client):
+        from unittest.mock import MagicMock
+
+        from auth import get_current_user
+        from db.models.user import User
+        from main import app
+
         token = register_and_get_token(app_client)
         headers = auth_headers(token)
 
+        admin = MagicMock(spec=User)
+        admin.id = 1
+        admin.role = "ADMIN"
+        app.dependency_overrides[get_current_user] = lambda: admin
+
         resp = app_client.get("/api/v1/admin/dlq/global-stats", headers=headers)
+        del app.dependency_overrides[get_current_user]
+
         assert resp.status_code == 200
         data = resp.json()
         assert "total_executions" in data
@@ -712,11 +725,24 @@ class TestStatsEndpoints:
         assert "total" in data
 
     def test_queue_stats(self, app_client, integration_redis):
+        from unittest.mock import MagicMock
+
+        from auth import get_current_user
+        from db.models.user import User
+        from main import app
+
         token = register_and_get_token(app_client)
         headers = auth_headers(token)
 
+        admin = MagicMock(spec=User)
+        admin.id = 1
+        admin.role = "ADMIN"
+        app.dependency_overrides[get_current_user] = lambda: admin
+
         with patch("api.admin_dlq.redis_client", integration_redis):
             resp = app_client.get("/api/v1/admin/dlq/queues", headers=headers)
+
+        del app.dependency_overrides[get_current_user]
 
         assert resp.status_code == 200
         data = resp.json()

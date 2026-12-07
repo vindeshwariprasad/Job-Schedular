@@ -14,6 +14,7 @@ from metrics.prometheus import scheduler_backpressure_active, scheduler_is_leade
 from queues.redis_client import redis_client
 from scheduler.scheduler import recover_orphaned_executions, run_scheduler_once
 from services.dependency_service import sweep_blocked_executions
+from utils.feature_flags import is_feature_enabled
 
 logger = get_logger("scheduler.runner")
 
@@ -162,15 +163,20 @@ def start_scheduler(redis=None):
             # --- Canary injection (BEFORE backpressure gate) ---
             now_mono = time.monotonic()
             if now_mono - last_canary >= CANARY_INTERVAL_SECONDS:
-                _inject_canary(r)
+                if is_feature_enabled("CANARY_ENABLED", r):
+                    _inject_canary(r)
                 last_canary = now_mono
 
             # --- Backpressure gate ---
-            bp_active, bp_sleep = _check_backpressure(r, backpressure_active)
-            backpressure_active = bp_active
-            if bp_active:
-                time.sleep(bp_sleep)
-                continue
+            if is_feature_enabled("BACKPRESSURE_ENABLED", r):
+                bp_active, bp_sleep = _check_backpressure(r, backpressure_active)
+                backpressure_active = bp_active
+                if bp_active:
+                    time.sleep(bp_sleep)
+                    continue
+            elif backpressure_active:
+                backpressure_active = False
+                scheduler_backpressure_active.set(0)
 
             db = SessionLocal()
             try:

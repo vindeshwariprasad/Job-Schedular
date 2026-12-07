@@ -73,10 +73,34 @@ def _register(client, username="dlquser", email="dlq@example.com"):
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
+def _register_admin(client, username="dlqadmin", email="dlqadmin@example.com"):
+    """Register a user and override get_current_user to return an ADMIN mock."""
+    from unittest.mock import MagicMock
+
+    from auth import get_current_user
+    from db.models.user import User
+    from main import app
+
+    resp = client.post("/api/v1/auth/register", json={
+        "username": username,
+        "email": email,
+        "password": "TestPass1",
+    })
+    token = resp.json()["access_token"]
+    user_id = resp.json()["user"]["id"]
+
+    admin = MagicMock(spec=User)
+    admin.id = user_id
+    admin.role = "ADMIN"
+    app.dependency_overrides[get_current_user] = lambda: admin
+
+    return {"Authorization": f"Bearer {token}"}
+
+
 class TestQueueDetails:
 
     def test_returns_all_queues(self, client, test_redis):
-        headers = _register(client)
+        headers = _register_admin(client)
         with patch("api.admin_dlq.redis_client", test_redis):
             resp = client.get("/api/v1/admin/dlq/queues/details", headers=headers)
 
@@ -89,7 +113,7 @@ class TestQueueDetails:
         assert "failed" in data
 
     def test_returns_queue_counts(self, client, test_redis):
-        headers = _register(client)
+        headers = _register_admin(client)
         test_redis.lpush("queue:ready:medium", json.dumps({"execution_id": "e1", "job_id": 1}))
         test_redis.lpush("queue:ready:medium", json.dumps({"execution_id": "e2", "job_id": 2}))
         test_redis.lpush("queue:processing", json.dumps({"execution_id": "e3", "job_id": 1}))
@@ -103,7 +127,7 @@ class TestQueueDetails:
         assert data["failed"]["count"] == 0
 
     def test_returns_parsed_items(self, client, test_redis):
-        headers = _register(client)
+        headers = _register_admin(client)
         test_redis.lpush("queue:ready:medium", json.dumps({"execution_id": "e1", "job_id": 1}))
 
         with patch("api.admin_dlq.redis_client", test_redis):
@@ -114,7 +138,7 @@ class TestQueueDetails:
         assert items[0]["execution_id"] == "e1"
 
     def test_handles_unparseable_items(self, client, test_redis):
-        headers = _register(client)
+        headers = _register_admin(client)
         test_redis.lpush("queue:ready:medium", "not-json")
 
         with patch("api.admin_dlq.redis_client", test_redis):
@@ -128,7 +152,7 @@ class TestQueueDetails:
 class TestQueueStats:
 
     def test_returns_queue_sizes(self, client, test_redis):
-        headers = _register(client)
+        headers = _register_admin(client)
         test_redis.lpush("queue:ready:medium", "a")
         test_redis.lpush("queue:failed", "b", "c")
 
@@ -296,7 +320,7 @@ class TestUserStatsWithData:
 class TestGlobalStats:
 
     def test_global_stats_returns_counts(self, client, test_db):
-        headers = _register(client)
+        headers = _register_admin(client)
         resp = client.get("/api/v1/admin/dlq/global-stats", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
