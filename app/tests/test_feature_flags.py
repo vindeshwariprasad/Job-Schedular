@@ -191,7 +191,9 @@ class TestAdminFeaturesEndpoint:
                 yield session
 
         app.dependency_overrides[get_db] = override_get_db
-        with patch("main.redis_client", FakeRedis()):
+        fake_redis = FakeRedis()
+        with patch("main.redis_client", fake_redis), \
+             patch("queues.redis_client.redis_client", fake_redis):
             from fastapi.testclient import TestClient
             c = TestClient(app)
             yield c, app
