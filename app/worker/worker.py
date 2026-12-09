@@ -434,6 +434,16 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
             extra=log_ctx,
         )
 
+    # ----------------------------
+    # Webhook delivery (SUCCESS)
+    # ----------------------------
+    try:
+        from services.webhook_service import create_webhook_delivery
+        create_webhook_delivery(db, job, execution, result_data=result_container.get("value"))
+        db.commit()
+    except Exception as e:
+        logger.error("Webhook creation error: %s", e, extra=log_ctx)
+
 
 # ----------------------------
 # Failure handling + retry / DLQ
@@ -555,6 +565,15 @@ def handle_failure(
             execution.attempt, str(error),
             extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
         )
+
+        # Webhook delivery (DLQ)
+        try:
+            from services.webhook_service import create_webhook_delivery
+            create_webhook_delivery(db, job, execution)
+            db.commit()
+        except Exception as e:
+            logger.error("Webhook creation error: %s", e, extra={"execution_id": execution.execution_id})
+
         return
 
     # RETRY

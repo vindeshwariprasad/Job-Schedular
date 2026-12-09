@@ -6,8 +6,10 @@ from db.models.job import Job
 from db.models.schedule import Schedule, ScheduleStatus
 from db.models.user import User
 from db.session import get_db
-from fastapi import APIRouter, Depends, HTTPException
+from errors import ErrorCode, api_error
+from fastapi import APIRouter, Depends, Request
 from schemas.schedule import ScheduleCreate, ScheduleResponse
+from services.audit_service import record_audit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,14 +22,20 @@ async def _get_user_job(job_id: int, db: AsyncSession, current_user: User) -> Jo
     )
     job = result.scalar_one_or_none()
     if not job:
-        raise HTTPException(status_code=404, detail={"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise api_error(ErrorCode.JOB_NOT_FOUND, status_code=404)
     return job
 
 
-@router.post("/{job_id}/schedule", response_model=ScheduleResponse)
+@router.post(
+    "/{job_id}/schedule",
+    response_model=ScheduleResponse,
+    summary="Create a schedule",
+    description="Attach a cron-based schedule to a job. Only one schedule per job is allowed.",
+)
 async def create_schedule(
     job_id: int,
     payload: ScheduleCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("USER")),
 ):
@@ -36,7 +44,7 @@ async def create_schedule(
     # Prevent duplicate schedule
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
     if result.scalar_one_or_none():
-        raise HTTPException(status_code=409, detail={"error_code": "SCHEDULE_EXISTS", "message": "Schedule already exists for this job"})
+        raise api_error(ErrorCode.SCHEDULE_EXISTS, status_code=409)
 
     # Validate cron
     now = datetime.now(UTC)
@@ -44,7 +52,7 @@ async def create_schedule(
         cron = croniter(payload.cron_expression, now)
         next_run_at = cron.get_next(datetime)
     except Exception:
-        raise HTTPException(status_code=400, detail={"error_code": "INVALID_CRON", "message": "Invalid cron expression"}) from None
+        raise api_error(ErrorCode.INVALID_CRON, status_code=400) from None
 
     schedule = Schedule(
         job_id=job_id,
@@ -56,13 +64,27 @@ async def create_schedule(
     )
 
     db.add(schedule)
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="CREATE_SCHEDULE",
+        resource_type="schedule",
+        resource_id=str(job_id),
+        detail=f"Created schedule for job {job_id} (cron='{payload.cron_expression}')",
+        ip_address=request.client.host if request.client else None,
+    )
     await db.commit()
     await db.refresh(schedule)
 
     return schedule
 
 
-@router.get("/{job_id}/schedule", response_model=ScheduleResponse)
+@router.get(
+    "/{job_id}/schedule",
+    response_model=ScheduleResponse,
+    summary="Get schedule",
+    description="Return the schedule attached to a job.",
+)
 async def get_schedule(
     job_id: int,
     db: AsyncSession = Depends(get_db),
@@ -72,13 +94,19 @@ async def get_schedule(
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
     schedule = result.scalar_one_or_none()
     if not schedule:
-        raise HTTPException(status_code=404, detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Schedule not found"})
+        raise api_error(ErrorCode.SCHEDULE_NOT_FOUND, status_code=404)
     return schedule
 
 
-@router.patch("/{job_id}/schedule/pause", response_model=ScheduleResponse)
+@router.patch(
+    "/{job_id}/schedule/pause",
+    response_model=ScheduleResponse,
+    summary="Pause a schedule",
+    description="Pause an active schedule. Completed schedules cannot be paused.",
+)
 async def pause_schedule(
     job_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("USER")),
 ):
@@ -86,20 +114,35 @@ async def pause_schedule(
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
     schedule = result.scalar_one_or_none()
     if not schedule:
-        raise HTTPException(status_code=404, detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Schedule not found"})
+        raise api_error(ErrorCode.SCHEDULE_NOT_FOUND, status_code=404)
 
     if schedule.status == ScheduleStatus.COMPLETED:
-        raise HTTPException(status_code=400, detail={"error_code": "SCHEDULE_COMPLETED", "message": "Schedule already completed its max runs"})
+        raise api_error(ErrorCode.SCHEDULE_COMPLETED, status_code=400)
 
     schedule.status = ScheduleStatus.PAUSED
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="PAUSE_SCHEDULE",
+        resource_type="schedule",
+        resource_id=str(job_id),
+        detail=f"Paused schedule for job {job_id}",
+        ip_address=request.client.host if request.client else None,
+    )
     await db.commit()
     await db.refresh(schedule)
     return schedule
 
 
-@router.patch("/{job_id}/schedule/resume", response_model=ScheduleResponse)
+@router.patch(
+    "/{job_id}/schedule/resume",
+    response_model=ScheduleResponse,
+    summary="Resume a schedule",
+    description="Resume a paused schedule. Recalculates next run time from now.",
+)
 async def resume_schedule(
     job_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("USER")),
 ):
@@ -107,24 +150,39 @@ async def resume_schedule(
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
     schedule = result.scalar_one_or_none()
     if not schedule:
-        raise HTTPException(status_code=404, detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Schedule not found"})
+        raise api_error(ErrorCode.SCHEDULE_NOT_FOUND, status_code=404)
 
     if schedule.status != ScheduleStatus.PAUSED:
-        raise HTTPException(status_code=400, detail={"error_code": "SCHEDULE_NOT_PAUSED", "message": "Schedule is not paused"})
+        raise api_error(ErrorCode.SCHEDULE_NOT_PAUSED, status_code=400)
 
     # Recalculate next_run_at from now
     now = datetime.now(UTC)
     cron = croniter(schedule.cron_expression, now)
     schedule.next_run_at = cron.get_next(datetime)
     schedule.status = ScheduleStatus.ACTIVE
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="RESUME_SCHEDULE",
+        resource_type="schedule",
+        resource_id=str(job_id),
+        detail=f"Resumed schedule for job {job_id}",
+        ip_address=request.client.host if request.client else None,
+    )
     await db.commit()
     await db.refresh(schedule)
     return schedule
 
 
-@router.delete("/{job_id}/schedule", status_code=204)
+@router.delete(
+    "/{job_id}/schedule",
+    status_code=204,
+    summary="Delete a schedule",
+    description="Remove the schedule from a job.",
+)
 async def delete_schedule(
     job_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("USER")),
 ):
@@ -132,7 +190,16 @@ async def delete_schedule(
     result = await db.execute(select(Schedule).where(Schedule.job_id == job_id))
     schedule = result.scalar_one_or_none()
     if not schedule:
-        raise HTTPException(status_code=404, detail={"error_code": "SCHEDULE_NOT_FOUND", "message": "Schedule not found"})
+        raise api_error(ErrorCode.SCHEDULE_NOT_FOUND, status_code=404)
 
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="DELETE_SCHEDULE",
+        resource_type="schedule",
+        resource_id=str(job_id),
+        detail=f"Deleted schedule for job {job_id}",
+        ip_address=request.client.host if request.client else None,
+    )
     await db.delete(schedule)
     await db.commit()

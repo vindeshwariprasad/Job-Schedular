@@ -4,6 +4,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ScheduleCreate(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "example": {"cron_expression": "*/5 * * * *", "max_runs": 100}
+    })
+
     cron_expression: str = Field(
         ...,
         json_schema_extra={"example": "*/5 * * * *"},

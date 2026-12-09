@@ -1,11 +1,20 @@
 import "@testing-library/jest-dom";
-import { cleanup } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 
-afterEach(() => {
+// Flush all pending microtasks (resolved promises) before cleanup.
+// This prevents React "not wrapped in act()" warnings caused by
+// async operations (e.g. AuthProvider's getMe()) that resolve after
+// the test body finishes but before the component unmounts.
+afterEach(async () => {
+  await act(async () => {
+    // Drain the microtask queue so pending setState calls complete
+    // while the component tree is still mounted.
+  });
   cleanup();
   localStorage.clear();
   vi.restoreAllMocks();
+  MockWebSocket.instances = [];
 });
 
 // Mock window.matchMedia

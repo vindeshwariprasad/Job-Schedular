@@ -16,5 +16,6 @@ class Job(Base):
 
     rate_limit_per_min = Column(Integer, default=60)
     is_active = Column(Boolean, default=True)
+    webhook_url = Column(String(2048), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())

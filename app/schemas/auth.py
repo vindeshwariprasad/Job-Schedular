@@ -5,6 +5,14 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class UserRegister(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "example": {
+            "username": "johndoe",
+            "email": "john@example.com",
+            "password": "SecurePass1",
+        }
+    })
+
     username: str = Field(..., min_length=3, max_length=30, pattern=r"^[a-zA-Z0-9_]+$")
     email: EmailStr
     password: str = Field(..., min_length=8, max_length=128)
@@ -22,6 +30,10 @@ class UserRegister(BaseModel):
 
 
 class UserLogin(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "example": {"username": "johndoe", "password": "SecurePass1"}
+    })
+
     username: str
     password: str
 
@@ -37,6 +49,10 @@ class UserResponse(BaseModel):
 
 
 class RoleUpdate(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "example": {"role": "ADMIN"}
+    })
+
     role: str = Field(..., pattern=r"^(ADMIN|USER|VIEWER)$")
 
 

@@ -217,7 +217,8 @@ class TestGetCurrentUser:
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(credentials=credentials, db=async_db)
         assert exc_info.value.status_code == 401
-        assert "missing subject" in exc_info.value.detail
+        assert exc_info.value.detail["error_code"] == "INVALID_TOKEN"
+        assert "missing subject" in exc_info.value.detail["message"]
 
     async def test_nonexistent_user_raises_401(self, async_db):
         from fastapi import HTTPException
@@ -228,7 +229,7 @@ class TestGetCurrentUser:
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(credentials=credentials, db=async_db)
         assert exc_info.value.status_code == 401
-        assert "User not found" in exc_info.value.detail
+        assert exc_info.value.detail["error_code"] == "USER_NOT_FOUND"
 
     async def test_non_integer_sub_raises_401(self, async_db):
         from fastapi import HTTPException
