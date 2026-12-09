@@ -14,9 +14,11 @@ from db.models.execution_event import ExecutionEvent
 from db.models.job import Job
 from db.models.user import User
 from db.session import get_db
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from errors import ErrorCode, api_error
+from fastapi import APIRouter, Depends, Query, Request
 from metrics.slo import compute_slo_report
 from queues.redis_client import redis_client
+from services.audit_service import record_audit
 from services.dlq_service import replay_dlq_execution
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +33,11 @@ async def _user_job_ids(db: AsyncSession, current_user: User):
     return [row[0] for row in result.all()]
 
 
-@router.get("/user-stats")
+@router.get(
+    "/user-stats",
+    summary="User execution stats",
+    description="Return execution success/failure/DLQ counts for the current user's jobs.",
+)
 async def user_stats(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -67,7 +73,11 @@ async def user_stats(
     }
 
 
-@router.get("/global-stats")
+@router.get(
+    "/global-stats",
+    summary="Global execution stats",
+    description="Return system-wide execution statistics. Admin only.",
+)
 async def global_stats(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -94,7 +104,11 @@ async def global_stats(
     }
 
 
-@router.get("/slo")
+@router.get(
+    "/slo",
+    summary="SLO compliance report",
+    description="Return SLI/SLO compliance across 24h, 7d, 30d windows with error budget. Admin only.",
+)
 async def slo_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -103,7 +117,11 @@ async def slo_report(
     return await compute_slo_report(db)
 
 
-@router.get("/execution-history")
+@router.get(
+    "/execution-history",
+    summary="Execution history by date",
+    description="Return daily aggregated execution counts (total, success, failed).",
+)
 async def execution_history(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -133,7 +151,11 @@ async def execution_history(
     ]
 
 
-@router.get("/")
+@router.get(
+    "/",
+    summary="List DLQ entries",
+    description="Return paginated dead letter queue entries for the current user's jobs.",
+)
 async def list_dlq(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
@@ -160,7 +182,11 @@ async def list_dlq(
     return {"items": items, "total": total, "page": page, "size": size}
 
 
-@router.post("/{execution_id}/replay")
+@router.post(
+    "/{execution_id}/replay",
+    summary="Replay DLQ entry",
+    description="Re-enqueue a failed execution from the dead letter queue.",
+)
 async def replay_dlq(
     execution_id: str,
     request: Request,
@@ -169,12 +195,31 @@ async def replay_dlq(
 ):
     trace_id = getattr(request.state, "request_id", None)
     try:
-        return await replay_dlq_execution(db, execution_id, trace_id=trace_id)
+        result = await replay_dlq_execution(db, execution_id, trace_id=trace_id)
+        record_audit(
+            db,
+            user_id=current_user.id,
+            action="REPLAY_DLQ",
+            resource_type="execution",
+            resource_id=execution_id,
+            detail=f"Replayed DLQ execution {execution_id}",
+            ip_address=request.client.host if request.client else None,
+        )
+        await db.commit()
+        return result
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from None
+        raise api_error(
+            ErrorCode.EXECUTION_NOT_FOUND,
+            status_code=404,
+            message=str(e),
+        ) from None
 
 
-@router.get("/executions")
+@router.get(
+    "/executions",
+    summary="List executions",
+    description="Return paginated executions for the current user, optionally filtered by status.",
+)
 async def list_executions(
     status: ExecutionStatus | None = None,
     page: int = Query(1, ge=1),
@@ -207,7 +252,11 @@ async def list_executions(
     return {"items": items, "total": total, "page": page, "size": size}
 
 
-@router.get("/queues")
+@router.get(
+    "/queues",
+    summary="Queue statistics",
+    description="Return current Redis queue depths by priority level. Admin only.",
+)
 async def queue_stats(current_user: User = Depends(require_role("ADMIN"))):
     high = redis_client.llen(QUEUE_READY_HIGH)
     med = redis_client.llen(QUEUE_READY_MEDIUM)
@@ -222,7 +271,11 @@ async def queue_stats(current_user: User = Depends(require_role("ADMIN"))):
     }
 
 
-@router.get("/queues/details")
+@router.get(
+    "/queues/details",
+    summary="Queue contents",
+    description="Return actual contents of all Redis queues. Admin only.",
+)
 async def queue_details(current_user: User = Depends(require_role("ADMIN"))):
     """Return actual contents of all Redis queues."""
     def parse_queue(queue_name):
@@ -259,7 +312,11 @@ async def queue_details(current_user: User = Depends(require_role("ADMIN"))):
     }
 
 
-@router.get("/executions/{execution_id}/events")
+@router.get(
+    "/executions/{execution_id}/events",
+    summary="Execution event timeline",
+    description="Return the event sourcing timeline for a specific execution.",
+)
 async def get_execution_events(
     execution_id: str,
     db: AsyncSession = Depends(get_db),
@@ -278,7 +335,7 @@ async def get_execution_events(
     )
     execution = exec_result.scalar_one_or_none()
     if execution is None:
-        raise HTTPException(status_code=404, detail="Execution not found")
+        raise api_error(ErrorCode.EXECUTION_NOT_FOUND, status_code=404)
 
     if not role_gte(current_user.role, "ADMIN"):
         job_result = await db.execute(
@@ -286,7 +343,7 @@ async def get_execution_events(
         )
         job = job_result.scalar_one_or_none()
         if job is None or job.user_id != current_user.id:
-            raise HTTPException(status_code=403, detail="Not authorized to view this execution")
+            raise api_error(ErrorCode.EXECUTION_FORBIDDEN, status_code=403)
 
     result = await db.execute(
         select(ExecutionEvent)

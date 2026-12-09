@@ -145,4 +145,50 @@ describe("JobDetail Page", () => {
       expect(screen.getByText("Schedule Job")).toBeInTheDocument();
     });
   });
+
+  it("renders webhook URL when present", async () => {
+    const { getJob } = await import("../../api/jobs");
+    getJob.mockResolvedValueOnce({
+      id: 1,
+      name: "Webhook Job",
+      task_type: "api_call",
+      payload: { url: "https://example.com", method: "GET" },
+      rate_limit_per_min: 60,
+      is_active: true,
+      priority: "MEDIUM",
+      depends_on_job_ids: [],
+      depends_on_jobs: [],
+      webhook_url: "https://hooks.slack.com/services/xxx",
+    });
+
+    renderJobDetail();
+
+    await waitFor(() => {
+      expect(screen.getByText("Webhook:")).toBeInTheDocument();
+    });
+    expect(screen.getByText("https://hooks.slack.com/services/xxx")).toBeInTheDocument();
+  });
+
+  it("does not render webhook section when webhook_url is null", async () => {
+    const { getJob } = await import("../../api/jobs");
+    getJob.mockResolvedValueOnce({
+      id: 1,
+      name: "No Webhook Job",
+      task_type: "api_call",
+      payload: { url: "https://example.com", method: "GET" },
+      rate_limit_per_min: 60,
+      is_active: true,
+      priority: "MEDIUM",
+      depends_on_job_ids: [],
+      depends_on_jobs: [],
+      webhook_url: null,
+    });
+
+    renderJobDetail();
+
+    await waitFor(() => {
+      expect(screen.getByText("No Webhook Job")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Webhook:")).not.toBeInTheDocument();
+  });
 });

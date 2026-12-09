@@ -122,6 +122,15 @@ export default function JobDetail() {
             </span>
           )}
         </p>
+
+        {job.webhook_url && (
+          <p className="text-gray-700 dark:text-gray-300">
+            <strong className="text-gray-900 dark:text-white">Webhook:</strong>{" "}
+            <code className="text-sm bg-gray-100 dark:bg-gray-800 px-2 py-0.5 rounded break-all">
+              {job.webhook_url}
+            </code>
+          </p>
+        )}
       </div>
 
       <div className="bg-white dark:bg-gray-900 rounded-xl shadow border border-gray-100 dark:border-gray-800 p-4">

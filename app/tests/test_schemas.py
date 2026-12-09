@@ -396,10 +396,12 @@ class TestJobResponseSchema:
         job.rate_limit_per_min = 60
         job.is_active = True
         job.priority = "HIGH"
+        job.webhook_url = None
         result = JobResponse.model_validate(job)
         assert result.id == 1
         assert result.is_active is True
         assert result.priority == "HIGH"
+        assert result.webhook_url is None
 
     def test_response_default_dependency_fields(self):
         resp = JobResponse(

@@ -188,11 +188,18 @@ def start_scheduler(redis=None):
                 else:
                     sleep_seconds = min(sleep_seconds * BACKOFF_MULTIPLIER, MAX_SLEEP)
 
-                # Periodic recovery + BLOCKED sweep (leader only)
+                # Periodic recovery + BLOCKED sweep + webhooks (leader only)
                 now = time.monotonic()
                 if now - last_recovery >= RECOVERY_INTERVAL:
                     recover_orphaned_executions(db)
                     sweep_blocked_executions(db, r)
+                    if is_feature_enabled("WEBHOOKS_ENABLED", r):
+                        from services.webhook_service import (
+                            cleanup_old_deliveries,
+                            deliver_pending_webhooks,
+                        )
+                        deliver_pending_webhooks(db, r)
+                        cleanup_old_deliveries(db)
                     last_recovery = now
 
             except Exception as e:

@@ -145,7 +145,7 @@ class TestRequireRole:
         with pytest.raises(HTTPException) as exc_info:
             await dep(current_user=user)
         assert exc_info.value.status_code == 403
-        assert "Insufficient permissions" in exc_info.value.detail
+        assert exc_info.value.detail["error_code"] == "INSUFFICIENT_PERMISSIONS"
 
     async def test_user_fails_admin_check(self, async_db):
         user = await _create_user(async_db, role="USER")
@@ -347,7 +347,7 @@ class TestAdminUsersEndpoint:
         del app.dependency_overrides[get_current_user]
 
         assert resp.status_code == 400
-        assert "Cannot change your own role" in resp.json()["detail"]
+        assert resp.json()["detail"]["error_code"] == "CANNOT_CHANGE_OWN_ROLE"
 
     def test_non_admin_gets_403(self, client):
         resp = client.post("/api/v1/auth/register", json={

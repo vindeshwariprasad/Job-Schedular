@@ -12,6 +12,8 @@ venv/
 .pytest_cache/
 .coverage
 htmlcov/
+.hypothesis/
+.ruff_cache/
 
 # Node / Frontend
 node_modules/

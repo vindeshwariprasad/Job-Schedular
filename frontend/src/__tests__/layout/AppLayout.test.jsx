@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { ThemeProvider } from "../../context/ThemeContext";
@@ -15,8 +15,8 @@ vi.mock("../../api/auth", () => ({
   },
 }));
 
-function renderLayout(children = <div>Page Content</div>) {
-  return render(
+async function renderLayout(children = <div>Page Content</div>) {
+  const result = render(
     <MemoryRouter initialEntries={["/dashboard"]}>
       <ThemeProvider>
         <AuthProvider>
@@ -25,23 +25,31 @@ function renderLayout(children = <div>Page Content</div>) {
       </ThemeProvider>
     </MemoryRouter>
   );
+  // Wait for AuthProvider's async getMe() to settle
+  await screen.findByText("testuser");
+  return result;
 }
 
 describe("AppLayout", () => {
-  it("renders children content", () => {
-    renderLayout(<div>My Page</div>);
+  beforeEach(() => {
+    localStorage.setItem("token", "test-token");
+    localStorage.setItem("user", JSON.stringify({ username: "testuser", email: "test@test.com" }));
+  });
+
+  it("renders children content", async () => {
+    await renderLayout(<div>My Page</div>);
     expect(screen.getByText("My Page")).toBeInTheDocument();
   });
 
-  it("renders sidebar with navigation", () => {
-    renderLayout();
+  it("renders sidebar with navigation", async () => {
+    await renderLayout();
     // "Job Scheduler" appears in both sidebar and mobile header
     expect(screen.getAllByText("Job Scheduler").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("Dashboard")).toBeInTheDocument();
   });
 
-  it("renders mobile header with hamburger button", () => {
-    renderLayout();
+  it("renders mobile header with hamburger button", async () => {
+    await renderLayout();
     // The mobile header has "Job Scheduler" text
     const titles = screen.getAllByText("Job Scheduler");
     expect(titles.length).toBeGreaterThanOrEqual(1);
@@ -49,7 +57,7 @@ describe("AppLayout", () => {
 
   it("opens mobile sidebar on hamburger click", async () => {
     const user = userEvent.setup();
-    renderLayout();
+    await renderLayout();
 
     // Find the hamburger button (mobile header)
     const buttons = screen.getAllByRole("button");
@@ -59,9 +67,11 @@ describe("AppLayout", () => {
 
     if (hamburger) {
       await user.click(hamburger);
-      // Should now have the mobile overlay
-      const overlays = document.querySelectorAll(".fixed.inset-0");
-      expect(overlays.length).toBeGreaterThan(0);
+      // Should now have the mobile overlay — wait for state update to flush
+      await waitFor(() => {
+        const overlays = document.querySelectorAll(".fixed.inset-0");
+        expect(overlays.length).toBeGreaterThan(0);
+      });
     }
   });
 });

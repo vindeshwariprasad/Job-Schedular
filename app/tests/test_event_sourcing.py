@@ -64,6 +64,7 @@ class TestEventType:
         expected = {
             "CREATED", "STARTED", "SUCCEEDED", "FAILED",
             "RETRYING", "RATE_LIMITED", "BLOCKED", "DLQ", "REPLAYED",
+            "WEBHOOK_SENT", "WEBHOOK_FAILED",
         }
         assert expected == {e.value for e in EventType}
 

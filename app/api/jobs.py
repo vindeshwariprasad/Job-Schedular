@@ -9,10 +9,12 @@ from db.models.retry_policy import RetryPolicy
 from db.models.schedule import Schedule
 from db.models.user import User
 from db.session import get_db
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from errors import ErrorCode, api_error
+from fastapi import APIRouter, Depends, Header, Query, Request
 from logging_config import get_logger
 from queues.redis_client import redis_client
 from schemas.job import JobCreate
+from services.audit_service import record_audit
 from services.idempotency_service import (
     IdempotencyResult,
     claim_idempotency_key,
@@ -77,6 +79,7 @@ def _enrich_job_response(job: Job, deps: list[dict]) -> dict:
         "priority": job.priority,
         "rate_limit_per_min": job.rate_limit_per_min,
         "is_active": job.is_active,
+        "webhook_url": job.webhook_url,
         "depends_on_job_ids": [d["id"] for d in deps],
         "depends_on_jobs": deps,
     }
@@ -94,18 +97,14 @@ async def _validate_dependencies_async(
         return
 
     if len(depends_on_job_ids) > MAX_DEPENDENCY_PARENTS:
-        raise HTTPException(
+        raise api_error(
+            ErrorCode.TOO_MANY_DEPENDENCIES,
             status_code=422,
-            detail={"error_code": "TOO_MANY_DEPENDENCIES",
-                    "message": f"A job can depend on at most {MAX_DEPENDENCY_PARENTS} parent jobs"},
+            message=f"A job can depend on at most {MAX_DEPENDENCY_PARENTS} parent jobs",
         )
 
     if len(depends_on_job_ids) != len(set(depends_on_job_ids)):
-        raise HTTPException(
-            status_code=422,
-            detail={"error_code": "DUPLICATE_DEPENDENCIES",
-                    "message": "Duplicate parent job IDs"},
-        )
+        raise api_error(ErrorCode.DUPLICATE_DEPENDENCIES, status_code=422)
 
     # Batch-load parents
     result = await db.execute(
@@ -116,18 +115,18 @@ async def _validate_dependencies_async(
 
     for pid in depends_on_job_ids:
         if pid not in found_ids:
-            raise HTTPException(
+            raise api_error(
+                ErrorCode.DEPENDENCY_NOT_FOUND,
                 status_code=404,
-                detail={"error_code": "DEPENDENCY_NOT_FOUND",
-                        "message": f"Parent job {pid} not found"},
+                message=f"Parent job {pid} not found",
             )
 
     for parent in parents:
         if parent.user_id != user_id:
-            raise HTTPException(
+            raise api_error(
+                ErrorCode.DEPENDENCY_FORBIDDEN,
                 status_code=403,
-                detail={"error_code": "DEPENDENCY_FORBIDDEN",
-                        "message": f"Cannot depend on job {parent.id}: belongs to another user"},
+                message=f"Cannot depend on job {parent.id}: belongs to another user",
             )
 
 
@@ -172,7 +171,11 @@ async def _detect_cycle_async(
 # Endpoints
 # ------------------------------------
 
-@router.get("")
+@router.get(
+    "",
+    summary="List jobs",
+    description="Return a paginated list of the current user's jobs with dependency info.",
+)
 async def list_jobs(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
@@ -202,7 +205,12 @@ async def list_jobs(
     return {"items": enriched, "total": total, "page": page, "size": size}
 
 
-@router.post("")
+@router.post(
+    "",
+    summary="Create a job",
+    description="Create a new job with optional dependencies, webhook URL, and idempotency key. "
+    "Supports api_call, string_manipulation, and math task types.",
+)
 async def create_job(
     payload: JobCreate,
     request: Request,
@@ -218,9 +226,10 @@ async def create_job(
         try:
             validate_idempotency_key(idempotency_key)
         except ValueError as e:
-            raise HTTPException(
+            raise api_error(
+                ErrorCode.IDEMPOTENCY_KEY_TOO_LONG,
                 status_code=422,
-                detail={"error_code": "IDEMPOTENCY_KEY_TOO_LONG", "message": str(e)},
+                message=str(e),
             ) from None
 
         payload_hash = compute_payload_hash(payload.model_dump())
@@ -240,18 +249,10 @@ async def create_job(
                 return check.cached_response
 
             if check.result == IdempotencyResult.MISMATCH:
-                raise HTTPException(
-                    status_code=422,
-                    detail={"error_code": "IDEMPOTENCY_PAYLOAD_MISMATCH",
-                            "message": "Idempotency-Key was used with a different request body"},
-                )
+                raise api_error(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, status_code=422)
 
             if check.result == IdempotencyResult.IN_PROGRESS:
-                raise HTTPException(
-                    status_code=409,
-                    detail={"error_code": "IDEMPOTENCY_IN_PROGRESS",
-                            "message": "A request with this key is already being processed"},
-                )
+                raise api_error(ErrorCode.IDEMPOTENCY_IN_PROGRESS, status_code=409)
 
             # IdempotencyResult.NEW — proceed to create
             idem_active = True
@@ -275,6 +276,7 @@ async def create_job(
         payload=payload.payload,
         priority=payload.priority,
         rate_limit_per_min=payload.rate_limit_per_min,
+        webhook_url=payload.webhook_url,
     )
 
     db.add(job)
@@ -286,11 +288,7 @@ async def create_job(
         has_cycle = await _detect_cycle_async(db, job.id, payload.depends_on_job_ids)
         if has_cycle:
             await db.rollback()
-            raise HTTPException(
-                status_code=400,
-                detail={"error_code": "CIRCULAR_DEPENDENCY",
-                        "message": "Adding this dependency would create a cycle"},
-            )
+            raise api_error(ErrorCode.CIRCULAR_DEPENDENCY, status_code=400)
 
         for parent_id in payload.depends_on_job_ids:
             dep = JobDependency(job_id=job.id, depends_on_job_id=parent_id)
@@ -306,6 +304,18 @@ async def create_job(
         deps = deps_map.get(job.id, deps)
 
     response_data = _enrich_job_response(job, deps)
+
+    # --- Audit log ---
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="CREATE_JOB",
+        resource_type="job",
+        resource_id=str(job.id),
+        detail=f"Created job '{job.name}' (type={job.task_type}, priority={job.priority})",
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
 
     # --- Store idempotency response ---
     if idem_active:
@@ -323,7 +333,11 @@ async def create_job(
     return response_data
 
 
-@router.get("/{job_id}")
+@router.get(
+    "/{job_id}",
+    summary="Get a job",
+    description="Return a single job by ID, including dependency information.",
+)
 async def get_job(
     job_id: int,
     db: AsyncSession = Depends(get_db),
@@ -335,13 +349,17 @@ async def get_job(
     job = result.scalar_one_or_none()
 
     if not job:
-        raise HTTPException(status_code=404, detail={"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise api_error(ErrorCode.JOB_NOT_FOUND, status_code=404)
 
     deps_map = await _load_dependencies_for_jobs(db, [job.id])
     return _enrich_job_response(job, deps_map.get(job.id, []))
 
 
-@router.get("/{job_id}/dependents")
+@router.get(
+    "/{job_id}/dependents",
+    summary="Get job dependents",
+    description="Return the full recursive tree of jobs that depend on this job.",
+)
 async def get_job_dependents(
     job_id: int,
     db: AsyncSession = Depends(get_db),
@@ -354,7 +372,7 @@ async def get_job_dependents(
     job = result.scalar_one_or_none()
 
     if not job:
-        raise HTTPException(status_code=404, detail={"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise api_error(ErrorCode.JOB_NOT_FOUND, status_code=404)
 
     # BFS to collect all dependents
     from collections import deque
@@ -388,9 +406,15 @@ async def get_job_dependents(
     return {"dependents": dependents}
 
 
-@router.delete("/{job_id}", status_code=204)
+@router.delete(
+    "/{job_id}",
+    status_code=204,
+    summary="Delete a job",
+    description="Delete a job and optionally cascade-delete all dependent jobs via ?cascade=true.",
+)
 async def delete_job(
     job_id: int,
+    request: Request,
     cascade: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("USER")),
@@ -401,7 +425,7 @@ async def delete_job(
     job = result.scalar_one_or_none()
 
     if not job:
-        raise HTTPException(status_code=404, detail={"error_code": "JOB_NOT_FOUND", "message": "Job not found"})
+        raise api_error(ErrorCode.JOB_NOT_FOUND, status_code=404)
 
     if cascade:
         # Collect full dependent tree, delete from leaves to root
@@ -458,4 +482,75 @@ async def delete_job(
         ))
         await db.delete(job)
 
+    detail_msg = f"Deleted job '{job.name}'"
+    if cascade:
+        detail_msg += f" (cascade, {len(all_ids) - 1} dependents)"
+    record_audit(
+        db,
+        user_id=current_user.id,
+        action="DELETE_JOB",
+        resource_type="job",
+        resource_id=str(job_id),
+        detail=detail_msg,
+        ip_address=request.client.host if request.client else None,
+    )
     await db.commit()
+
+
+@router.get(
+    "/{job_id}/webhook-deliveries",
+    summary="List webhook deliveries",
+    description="Return paginated webhook delivery history for a job.",
+)
+async def list_webhook_deliveries(
+    job_id: int,
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List webhook delivery history for a job."""
+    from db.models.webhook_delivery import WebhookDelivery
+
+    # Verify job exists and belongs to user
+    result = await db.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+    if not job:
+        raise api_error(ErrorCode.JOB_NOT_FOUND, status_code=404)
+    if job.user_id != current_user.id and current_user.role != "ADMIN":
+        raise api_error(ErrorCode.JOB_FORBIDDEN, status_code=403)
+
+    # Count total
+    count_result = await db.execute(
+        select(func.count(WebhookDelivery.id)).where(WebhookDelivery.job_id == job_id)
+    )
+    total = count_result.scalar() or 0
+
+    # Paginated query
+    offset = (page - 1) * size
+    result = await db.execute(
+        select(WebhookDelivery)
+        .where(WebhookDelivery.job_id == job_id)
+        .order_by(WebhookDelivery.created_at.desc())
+        .offset(offset)
+        .limit(size)
+    )
+    deliveries = result.scalars().all()
+
+    items = [
+        {
+            "id": d.id,
+            "execution_id": d.execution_id,
+            "webhook_url": d.webhook_url,
+            "status": d.status,
+            "attempt": d.attempt,
+            "max_attempts": d.max_attempts,
+            "http_status_code": d.http_status_code,
+            "last_error": d.last_error,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+            "delivered_at": d.delivered_at.isoformat() if d.delivered_at else None,
+        }
+        for d in deliveries
+    ]
+
+    return {"items": items, "total": total, "page": page, "size": size}

@@ -15,8 +15,8 @@ vi.mock("../../api/auth", () => ({
   },
 }));
 
-function renderSidebar(props = {}) {
-  return render(
+async function renderSidebar(props = {}) {
+  const result = render(
     <MemoryRouter initialEntries={["/dashboard"]}>
       <ThemeProvider>
         <AuthProvider>
@@ -25,6 +25,10 @@ function renderSidebar(props = {}) {
       </ThemeProvider>
     </MemoryRouter>
   );
+  // Wait for AuthProvider's async getMe() to settle so state updates
+  // happen inside the test rather than after cleanup.
+  await screen.findByText("testuser");
+  return result;
 }
 
 describe("Sidebar", () => {
@@ -33,13 +37,13 @@ describe("Sidebar", () => {
     localStorage.setItem("user", JSON.stringify({ username: "testuser", email: "test@test.com" }));
   });
 
-  it("renders app title", () => {
-    renderSidebar();
+  it("renders app title", async () => {
+    await renderSidebar();
     expect(screen.getByText("Job Scheduler")).toBeInTheDocument();
   });
 
-  it("renders all navigation links", () => {
-    renderSidebar();
+  it("renders all navigation links", async () => {
+    await renderSidebar();
     expect(screen.getByText("Dashboard")).toBeInTheDocument();
     expect(screen.getByText("Jobs")).toBeInTheDocument();
     expect(screen.getByText("Executions")).toBeInTheDocument();
@@ -48,8 +52,8 @@ describe("Sidebar", () => {
     expect(screen.getByText("Metrics")).toBeInTheDocument();
   });
 
-  it("renders correct link hrefs", () => {
-    renderSidebar();
+  it("renders correct link hrefs", async () => {
+    await renderSidebar();
     expect(screen.getByText("Dashboard").closest("a")).toHaveAttribute("href", "/dashboard");
     expect(screen.getByText("Jobs").closest("a")).toHaveAttribute("href", "/jobs");
     expect(screen.getByText("Executions").closest("a")).toHaveAttribute("href", "/executions");
@@ -58,40 +62,40 @@ describe("Sidebar", () => {
     expect(screen.getByText("Metrics").closest("a")).toHaveAttribute("href", "/metrics");
   });
 
-  it("renders theme toggle button", () => {
-    renderSidebar();
+  it("renders theme toggle button", async () => {
+    await renderSidebar();
     expect(screen.getByText("Dark Mode")).toBeInTheDocument();
   });
 
   it("toggles theme on click", async () => {
     const user = userEvent.setup();
-    renderSidebar();
+    await renderSidebar();
 
     await user.click(screen.getByText("Dark Mode"));
     expect(screen.getByText("Light Mode")).toBeInTheDocument();
   });
 
   it("renders user info when logged in", async () => {
-    renderSidebar();
-    expect(await screen.findByText("testuser")).toBeInTheDocument();
-    expect(await screen.findByText("test@test.com")).toBeInTheDocument();
+    await renderSidebar();
+    expect(screen.getByText("testuser")).toBeInTheDocument();
+    expect(screen.getByText("test@test.com")).toBeInTheDocument();
   });
 
   it("renders sign out button", async () => {
-    renderSidebar();
-    expect(await screen.findByText("Sign Out")).toBeInTheDocument();
+    await renderSidebar();
+    expect(screen.getByText("Sign Out")).toBeInTheDocument();
   });
 
-  it("renders close button when onClose is provided", () => {
+  it("renders close button when onClose is provided", async () => {
     const onClose = vi.fn();
-    renderSidebar({ onClose });
+    await renderSidebar({ onClose });
     // Close button should exist (mobile)
     const buttons = screen.getAllByRole("button");
     expect(buttons.length).toBeGreaterThan(0);
   });
 
-  it("does not render close button when no onClose", () => {
-    renderSidebar();
+  it("does not render close button when no onClose", async () => {
+    await renderSidebar();
     // Only theme toggle and sign out buttons should exist
     const buttons = screen.getAllByRole("button");
     // Theme toggle + Sign Out = 2 buttons

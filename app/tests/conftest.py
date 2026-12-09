@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+pytest_plugins = ["tests.conftest_integration"]
+
 
 # ------------------------------------
 # Sync in-memory SQLite for unit tests

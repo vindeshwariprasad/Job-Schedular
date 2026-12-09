@@ -17,6 +17,8 @@ class EventType(StrEnum):
     BLOCKED = "BLOCKED"
     DLQ = "DLQ"
     REPLAYED = "REPLAYED"
+    WEBHOOK_SENT = "WEBHOOK_SENT"
+    WEBHOOK_FAILED = "WEBHOOK_FAILED"
 
 
 class ExecutionEvent(Base):

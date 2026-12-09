@@ -7,12 +7,14 @@ from contextlib import asynccontextmanager
 
 from api import auth, jobs, schedules
 from api import metrics as worker_metrics_api
+from api.admin_audit import router as admin_audit_router
 from api.admin_dlq import router as admin_dlq_router
 from api.admin_features import router as admin_features_router
 from api.admin_users import router as admin_users_router
 from auth import decode_token
 from config import API_RATE_LIMIT, API_RATE_WINDOW, AUTH_RATE_LIMIT, AUTH_RATE_WINDOW, TRUSTED_PROXY_COUNT
 from db.session import async_engine
+from errors import ErrorCode
 from fastapi import APIRouter, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -29,6 +31,7 @@ from queues.redis_client import redis_client
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from websocket.connection_manager import manager as ws_manager
 from websocket.redis_listener import listen_to_execution_updates
 
@@ -133,7 +136,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 status_code=503,
                 content={
-                    "error_code": "SERVICE_UNAVAILABLE",
+                    "error_code": str(ErrorCode.SERVICE_UNAVAILABLE),
                     "detail": "Rate limiting service temporarily unavailable.",
                 },
                 headers={"Retry-After": "30"},
@@ -149,7 +152,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 status_code=429,
                 content={
-                    "error_code": "RATE_LIMITED",
+                    "error_code": str(ErrorCode.RATE_LIMITED),
                     "detail": "Too many requests. Please try again later.",
                 },
                 headers={
@@ -221,6 +224,7 @@ app.add_middleware(
 )
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(CorrelationIDMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 # ─── Global Exception Handler ─────────────────
@@ -241,7 +245,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
         content={
-            "error_code": "INTERNAL_ERROR",
+            "error_code": str(ErrorCode.INTERNAL_ERROR),
             "detail": "Internal server error",
             "request_id": request_id,
         },
@@ -314,4 +318,5 @@ v1.include_router(worker_metrics_api.router)
 v1.include_router(admin_dlq_router)
 v1.include_router(admin_users_router)
 v1.include_router(admin_features_router)
+v1.include_router(admin_audit_router)
 app.include_router(v1)

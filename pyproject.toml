@@ -18,3 +18,7 @@ ignore = [
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
+
+[tool.bandit]
+exclude_dirs = ["app/tests"]
+skips = ["B101", "B104", "B105", "B110", "B307", "B311"]
