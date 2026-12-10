@@ -55,6 +55,15 @@ OUTBOUND_ALLOWED_HOSTS: str = os.getenv("OUTBOUND_ALLOWED_HOSTS", "")
 # Bigger results are kept as a truncated preview.
 RESULT_MAX_BYTES: int = int(os.getenv("RESULT_MAX_BYTES", 16384))
 
+# Retention (run hourly by the scheduler leader). 0 disables a rule.
+# Finished (SUCCESS/FAILED) executions and their events are deleted after
+# EXECUTION_RETENTION_DAYS, except a job's latest finished execution
+# (dependencies read it) and executions still referenced by the DLQ.
+# DLQ entries are deleted after DLQ_RETENTION_DAYS.
+EXECUTION_RETENTION_DAYS: int = max(0, int(os.getenv("EXECUTION_RETENTION_DAYS", 30)))
+DLQ_RETENTION_DAYS: int = max(0, int(os.getenv("DLQ_RETENTION_DAYS", 90)))
+RETENTION_INTERVAL: int = max(60, int(os.getenv("RETENTION_INTERVAL", 3600)))
+
 # RBAC
 ADMIN_EMAIL: str | None = os.getenv("ADMIN_EMAIL")
 

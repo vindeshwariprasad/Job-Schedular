@@ -83,6 +83,12 @@ services:
     environment:
       SERVICE_NAME: api
       WEB_CONCURRENCY: "2"
+      # Requests arrive through the frontend's nginx, which appends the client
+      # address to X-Forwarded-For. Safe only because the API port is not
+      # published: nothing can reach it except through nginx.
+      TRUSTED_PROXY_COUNT: "1"
+      # Dashboard metrics are proxied from the worker; "localhost" would be the API itself.
+      WORKER_METRICS_URL: http://worker:9101
       # Aggregate /metrics across gunicorn workers (cleared on each start)
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
     depends_on:

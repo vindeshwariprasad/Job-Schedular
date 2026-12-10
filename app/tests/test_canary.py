@@ -293,55 +293,44 @@ class TestHandleTaskCanaryBranch:
 
 
 class TestHealthCanaryIntegration:
+    """/health reads the canary from Redis (shared by all processes), not a local gauge.
 
-    def test_health_includes_canary_field(self, client):
-        from metrics.prometheus import canary_healthy
-        canary_healthy.set(1)
+    Before: /health read the API process's own canary_healthy gauge, which only
+    the worker process ever changes, so a real deployment always said "healthy".
+    """
 
-        with patch("main.async_engine") as mock_engine, \
-             patch("main.redis_client") as mock_redis:
-            from unittest.mock import AsyncMock
+    def _health(self, client, canary_hash, flag_on=True):
+        from unittest.mock import AsyncMock
+        with patch("main.async_engine") as mock_engine,              patch("main.redis_client") as mock_redis,              patch("main.is_feature_enabled", return_value=flag_on):
             mock_conn = AsyncMock()
             mock_engine.connect = MagicMock(return_value=AsyncMock())
             mock_engine.connect.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
             mock_engine.connect.return_value.__aexit__ = AsyncMock(return_value=False)
             mock_conn.execute = AsyncMock()
             mock_redis.ping.return_value = True
+            mock_redis.hgetall.return_value = canary_hash
+            return client.get("/health")
 
-            resp = client.get("/health")
-
+    def test_recent_success_is_healthy(self, client):
+        resp = self._health(client, {"last_success_at": str(time.time() - 60), "consecutive_failures": "0"})
         assert resp.status_code == 200
-        assert "canary" in resp.json()
         assert resp.json()["canary"] == "healthy"
 
-    def test_health_503_when_canary_unhealthy(self, client):
+    def test_worker_gauge_does_not_matter(self, client):
+        """The local gauge (set by worker code) is not what /health reports."""
         from metrics.prometheus import canary_healthy
-        canary_healthy.set(0)
+        canary_healthy.set(1)
+        resp = self._health(client, {"last_injected_at": str(time.time() - 3600)})
+        assert resp.json()["canary"] == "stale"
 
-        with patch("main.async_engine") as mock_engine, \
-             patch("main.redis_client") as mock_redis:
-            from unittest.mock import AsyncMock
-            mock_conn = AsyncMock()
-            mock_engine.connect = MagicMock(return_value=AsyncMock())
-            mock_engine.connect.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
-            mock_engine.connect.return_value.__aexit__ = AsyncMock(return_value=False)
-            mock_conn.execute = AsyncMock()
-            mock_redis.ping.return_value = True
-
-            resp = client.get("/health")
-
-        assert resp.status_code == 503
+    def test_stale_canary_is_reported_but_api_stays_200(self, client):
+        """Workers down: the canary goes stale, but the API itself is fine, so a
+        load balancer must not take it out of service."""
+        resp = self._health(client, {"last_success_at": str(time.time() - 7200),
+                                     "last_injected_at": str(time.time() - 3600)})
+        assert resp.status_code == 200
         data = resp.json()
-        assert data["canary"] == "unhealthy"
-        assert data["status"] == "unhealthy"
+        assert data["canary"] == "stale" and data["status"] == "healthy"
 
-        # Reset for other tests
-        canary_healthy.set(1)
-
-    def test_canary_startup_default_healthy(self):
-        """On startup, canary_healthy should default to 1 (optimistic)."""
-        from metrics.prometheus import canary_healthy
-        # The gauge is initialized to 1 in prometheus.py
-        # Reset it to simulate fresh import
-        canary_healthy.set(1)
-        assert canary_healthy._value.get() == 1
+    def test_disabled_flag(self, client):
+        assert self._health(client, {}, flag_on=False).json()["canary"] == "disabled"

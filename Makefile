@@ -67,8 +67,9 @@ docker-up: ## Start dev environment with Docker Compose
 docker-down: ## Stop Docker Compose services
 	docker compose down
 
-docker-prod: ## Start production environment
-	docker compose -f docker-compose.prod.yml up -d --build
+docker-prod: ## Start production environment (reads .env.prod; see docs/OPERATIONS.md)
+	test -f .env.prod || { echo "Missing .env.prod (see docs/OPERATIONS.md section 2)"; exit 1; }
+	docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
 docker-logs: ## Tail Docker Compose logs
 	docker compose logs -f

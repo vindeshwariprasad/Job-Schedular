@@ -6,7 +6,7 @@ import bcrypt
 from db.models.user import User, UserRole, role_gte
 from db.session import get_db
 from errors import ErrorCode, api_error
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy import select
@@ -33,43 +33,54 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def create_access_token(data: dict) -> str:
+    """Sign a token. Pass ``tv`` (the user's token_version) so it can be revoked."""
     to_encode = data.copy()
     expire = datetime.now(UTC) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_db),
-) -> User:
-    token = credentials.credentials
+def token_for(user: User) -> str:
+    """Access token for ``user``, stamped with its current token version."""
+    return create_access_token(data={"sub": str(user.id), "tv": user.token_version or 0})
+
+
+async def user_for_token(token: str, db: AsyncSession) -> User:
+    """Validate a token and return its user, or raise 401.
+
+    Checks the signature and expiry, that the user still exists, and that the
+    token's version matches the user's current ``token_version``: logging out
+    (or an admin revoke) bumps the version, so every older token stops working
+    immediately. Tokens issued before versions existed count as version 0.
+    """
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        sub = payload.get("sub")
-        if sub is None:
-            raise api_error(
-                ErrorCode.INVALID_TOKEN,
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                message="Invalid token: missing subject",
-            )
-        user_id = int(sub)
-    except (JWTError, TypeError, ValueError):
-        raise api_error(
-            ErrorCode.INVALID_TOKEN,
-            status_code=status.HTTP_401_UNAUTHORIZED,
-        ) from None
-    except HTTPException:
-        raise
+    except JWTError:
+        raise api_error(ErrorCode.INVALID_TOKEN, status_code=status.HTTP_401_UNAUTHORIZED) from None
+    if payload.get("sub") is None:
+        raise api_error(ErrorCode.INVALID_TOKEN, status_code=status.HTTP_401_UNAUTHORIZED,
+                        message="Invalid token: missing subject")
+    try:
+        user_id = int(payload["sub"])
+        token_version = int(payload.get("tv", 0))
+    except (TypeError, ValueError):
+        raise api_error(ErrorCode.INVALID_TOKEN, status_code=status.HTTP_401_UNAUTHORIZED) from None
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
     if user is None:
-        raise api_error(
-            ErrorCode.USER_NOT_FOUND,
-            status_code=status.HTTP_401_UNAUTHORIZED,
-        )
+        raise api_error(ErrorCode.USER_NOT_FOUND, status_code=status.HTTP_401_UNAUTHORIZED)
+    if token_version != (user.token_version or 0):
+        raise api_error(ErrorCode.INVALID_TOKEN, status_code=status.HTTP_401_UNAUTHORIZED,
+                        message="Token has been revoked; please log in again")
     return user
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    return await user_for_token(credentials.credentials, db)
 
 
 def decode_token(token: str) -> int | None:

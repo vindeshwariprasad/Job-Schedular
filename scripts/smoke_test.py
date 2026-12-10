@@ -188,6 +188,25 @@ def run_smoke(
             r = client.get("/metrics")
             if r.status_code != 200 or "# HELP" not in r.text:
                 raise SmokeFailure(f"HTTP {r.status_code}")
+
+        if frontend is not None:
+            # What the browser does: call the API through the frontend's nginx.
+            # A redirect here once broke the DLQ page (wrong host/port), and
+            # API-only checks could not see it.
+            with step("frontend proxy serves the API (DLQ list, no redirect)") as d:
+                r = frontend.get(f"{API}/admin/dlq", follow_redirects=False,
+                                 headers={"Authorization": client.headers["Authorization"]})
+                if r.status_code != 200 or "items" not in r.json():
+                    raise SmokeFailure(f"HTTP {r.status_code} {r.headers.get('location', '')}")
+                d["text"] = f"{len(r.json()['items'])} DLQ entries"
+
+            # The dashboard's queue figures: proxied API -> worker. It used to
+            # point at localhost inside the API container and always failed.
+            with step("dashboard worker metrics load through the frontend proxy") as d:
+                r = frontend.get(f"{API}/worker/metrics", follow_redirects=False,
+                                 headers={"Authorization": client.headers["Authorization"]})
+                if r.status_code != 200 or "# HELP" not in r.text:
+                    raise SmokeFailure(f"HTTP {r.status_code}: {_body(r, *secrets)}")
     except SmokeFailure:
         pass  # already recorded; later steps are skipped
     finally:

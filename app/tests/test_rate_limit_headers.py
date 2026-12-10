@@ -82,14 +82,15 @@ class TestRateLimitHeaders:
         body = response.json()
         assert body["error_code"] == "RATE_LIMITED"
 
-    def test_503_on_redis_failure(self, client):
-        """Redis connection failure should return 503 with Retry-After."""
+    def test_503_on_redis_failure_for_writes(self, client):
+        """Writes fail CLOSED when Redis is down: 503 with Retry-After."""
         with (
             patch("main.check_rate_limit", side_effect=ConnectionError("refused")),
             patch("main.decode_token", return_value=42),
         ):
-            response = client.get(
+            response = client.post(
                 "/api/v1/jobs",
+                json={"name": "x", "task_type": "math", "payload": {"expression": "1"}},
                 headers={"Authorization": "Bearer fake-token"},
             )
 
@@ -97,6 +98,26 @@ class TestRateLimitHeaders:
         assert response.headers["Retry-After"] == "30"
         body = response.json()
         assert body["error_code"] == "SERVICE_UNAVAILABLE"
+
+    def test_reads_fail_open_on_redis_failure(self, client):
+        """Reads are served (unthrottled) when Redis is down, and counted."""
+        from metrics.prometheus import api_rate_limit_fail_open_total
+
+        before = api_rate_limit_fail_open_total._value.get()
+        with (
+            patch("main.check_rate_limit", side_effect=ConnectionError("refused")),
+            patch("main.decode_token", return_value=42),
+        ):
+            response = client.get("/api/v1/jobs", headers={"Authorization": "Bearer fake-token"})
+
+        assert response.status_code != 503  # reached the endpoint (401 here: fake token)
+        assert api_rate_limit_fail_open_total._value.get() == before + 1
+
+    def test_login_fails_closed_on_redis_failure(self, client):
+        """Brute-force protection is never bypassed: login gets 503 without Redis."""
+        with patch("main.check_rate_limit", side_effect=ConnectionError("refused")):
+            response = client.post("/api/v1/auth/login", json={"username": "a", "password": "b"})
+        assert response.status_code == 503
 
 
 class TestAuthEndpoints:
@@ -210,23 +231,37 @@ class TestCorrelationID:
 class TestXForwardedFor:
     """X-Forwarded-For handling with TRUSTED_PROXY_COUNT."""
 
-    def test_trusted_proxy_extracts_client_ip(self, client):
-        """With TRUSTED_PROXY_COUNT=1, should use second-to-last IP from X-Forwarded-For."""
+    def _login_key(self, client, xff: str, trusted: int = 1) -> str:
         result = _allowed_result(limit=20, remaining=19)
         with (
-            patch("main.TRUSTED_PROXY_COUNT", 1),
+            patch("main.TRUSTED_PROXY_COUNT", trusted),
             patch("main.check_rate_limit", return_value=result) as mock_check,
         ):
             client.post(
                 "/api/v1/auth/login",
                 json={"username": "test", "password": "pass"},
-                headers={"X-Forwarded-For": "203.0.113.1, 10.0.0.1"},
+                headers={"X-Forwarded-For": xff},
             )
-
         mock_check.assert_called_once()
         args = mock_check.call_args
-        key = args[0][1] if len(args[0]) > 1 else args.kwargs.get("key", "")
-        assert "203.0.113.1" in key
+        return args[0][1] if len(args[0]) > 1 else args.kwargs.get("key", "")
+
+    def test_trusted_proxy_extracts_client_ip(self, client):
+        """Behind one proxy that appends the client address, the LAST entry is the client."""
+        assert self._login_key(client, "203.0.113.7").endswith(":203.0.113.7")
+
+    def test_forged_entries_are_ignored(self, client):
+        """A client can prepend anything; only the entry our proxy appended counts.
+
+        Before the fix the second-to-last entry was used, so rotating a forged
+        value gave every login attempt a fresh rate-limit bucket.
+        """
+        keys = {self._login_key(client, f"198.51.100.{i}, 203.0.113.7") for i in range(5)}
+        assert keys == {"api_rate:ip:203.0.113.7"}
+
+    def test_header_ignored_without_trusted_proxies(self, client):
+        """TRUSTED_PROXY_COUNT=0 (direct exposure): the header is client-controlled, so it is ignored."""
+        assert "198.51.100.9" not in self._login_key(client, "198.51.100.9", trusted=0)
 
 
 class TestPrometheusCounters:

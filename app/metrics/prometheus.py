@@ -124,6 +124,17 @@ scheduler_cycles_throttled_total = Counter(
     "Leader cycles where backpressure held back new executions (maintenance still ran)",
 )
 
+api_rate_limit_fail_open_total = Counter(
+    "api_rate_limit_fail_open_total",
+    "Read requests served without rate limiting because Redis was unavailable",
+)
+
+retention_deleted_total = Counter(
+    "retention_deleted_total",
+    "Rows deleted by the retention job",
+    ["table"],  # executions | execution_events | dead_letter_jobs
+)
+
 outbound_blocked_total = Counter(
     "outbound_blocked_total",
     "Outbound requests refused because the destination is private/internal (SSRF guard)",

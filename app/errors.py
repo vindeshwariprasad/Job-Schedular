@@ -67,6 +67,7 @@ class ErrorCode(StrEnum):
     # ── Rate Limiting / Infrastructure ────────
     RATE_LIMITED = "RATE_LIMITED"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    WORKER_METRICS_UNAVAILABLE = "WORKER_METRICS_UNAVAILABLE"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
@@ -100,6 +101,7 @@ _DEFAULT_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.INVALID_CURSOR: "Invalid pagination cursor",
     ErrorCode.RATE_LIMITED: "Too many requests. Please try again later.",
     ErrorCode.SERVICE_UNAVAILABLE: "Rate limiting service temporarily unavailable.",
+    ErrorCode.WORKER_METRICS_UNAVAILABLE: "Worker metrics are temporarily unavailable.",
     ErrorCode.INTERNAL_ERROR: "Internal server error",
 }
 

@@ -1,4 +1,8 @@
-from auth import create_access_token, get_current_user, hash_password, verify_password
+import asyncio
+import functools
+import secrets
+
+from auth import get_current_user, hash_password, token_for, verify_password
 from db.models.user import User
 from db.session import get_db
 from errors import ErrorCode, api_error
@@ -9,9 +13,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+
+@functools.lru_cache(maxsize=1)
+def _dummy_hash() -> str:
+    """A real bcrypt hash of a random secret; nobody's password matches it."""
+    return hash_password(secrets.token_urlsafe(32))
+
 # Auth rate limiting is now handled by RateLimitMiddleware in main.py.
 # Per-IP sliding window (AUTH_RATE_LIMIT/AUTH_RATE_WINDOW) applies to
 # /auth/login and /auth/register automatically via middleware.
+#
+# bcrypt is deliberately slow (~200ms of CPU per hash). Called directly inside
+# an async handler it would freeze this process's event loop, stalling EVERY
+# other request while it hashes (measured: other endpoints' p99 rose to 2-3.6s
+# during a burst of sign-ups). So hashing runs in a worker thread; bcrypt
+# releases the GIL, so hashes also run in parallel.
 
 
 @router.post(
@@ -34,16 +50,17 @@ async def register(
     if result.scalar_one_or_none():
         raise api_error(ErrorCode.EMAIL_TAKEN, status_code=status.HTTP_409_CONFLICT)
 
+    hashed = await asyncio.to_thread(hash_password, payload.password)
     user = User(
         username=payload.username,
         email=payload.email,
-        hashed_password=hash_password(payload.password),
+        hashed_password=hashed,
     )
     db.add(user)
     await db.commit()
     await db.refresh(user)
 
-    access_token = create_access_token(data={"sub": str(user.id)})
+    access_token = token_for(user)
     return Token(
         access_token=access_token,
         user=UserResponse.model_validate(user),
@@ -63,10 +80,15 @@ async def login(
     result = await db.execute(select(User).where(User.username == payload.username))
     user = result.scalar_one_or_none()
 
-    if not user or not verify_password(payload.password, user.hashed_password):
+    # Always run one bcrypt check, even for an unknown username (against a
+    # dummy hash): otherwise "no such user" answered instantly while "wrong
+    # password" took ~200ms, and the timing revealed which usernames exist.
+    hashed = user.hashed_password if user else _dummy_hash()
+    password_ok = await asyncio.to_thread(verify_password, payload.password, hashed)
+    if not user or not password_ok:
         raise api_error(ErrorCode.INVALID_CREDENTIALS, status_code=status.HTTP_401_UNAUTHORIZED)
 
-    access_token = create_access_token(data={"sub": str(user.id)})
+    access_token = token_for(user)
     return Token(
         access_token=access_token,
         user=UserResponse.model_validate(user),
@@ -81,3 +103,18 @@ async def login(
 )
 async def get_me(current_user: User = Depends(get_current_user)):
     return current_user
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Log out everywhere",
+    description="Revoke every token issued to the current user (all devices). "
+    "Any request with an older token gets 401 INVALID_TOKEN.",
+)
+async def logout(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    current_user.token_version = (current_user.token_version or 0) + 1
+    await db.commit()

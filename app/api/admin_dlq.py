@@ -23,6 +23,7 @@ from services.audit_service import record_audit
 from services.dlq_service import replay_dlq_execution
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.client_ip import client_ip
 from utils.pagination import CursorParams, cursor_params, paginate
 
 router = APIRouter(prefix="/admin/dlq", tags=["Admin DLQ"])
@@ -163,8 +164,12 @@ async def execution_history(
     ]
 
 
+# Served at both "/admin/dlq" and "/admin/dlq/". With only "/", a request
+# without the slash got a redirect, and behind nginx that redirect pointed at
+# the wrong host/port, so the DLQ page never loaded in the Docker deployment.
+@router.get("/", include_in_schema=False)
 @router.get(
-    "/",
+    "",
     summary="List DLQ entries",
     description=(
         "Return dead letter queue entries for the current user's jobs, newest first "
@@ -219,7 +224,7 @@ async def replay_dlq(
             resource_type="execution",
             resource_id=execution_id,
             detail=f"Replayed DLQ execution {execution_id}",
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request),
         )
         await db.commit()
         return result

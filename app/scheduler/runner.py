@@ -10,6 +10,7 @@ from config import (
     BACKPRESSURE_CRITICAL_THRESHOLD,
     BACKPRESSURE_WARN_THRESHOLD,
     CANARY_INTERVAL_SECONDS,
+    RETENTION_INTERVAL,
     WATCHDOG_INTERVAL,
     validate_heartbeat_config,
 )
@@ -25,9 +26,11 @@ from metrics.prometheus import (
 )
 from queues.delay_queue import promote_due, seconds_until_next_due
 from queues.redis_client import redis_client
+from scheduler.retention import run_retention
 from scheduler.scheduler import recover_orphaned_executions, run_scheduler_once
 from scheduler.watchdog import recover_stale_running
 from services.dependency_service import sweep_blocked_executions
+from utils.canary_status import record_injected
 from utils.feature_flags import is_feature_enabled
 
 logger = get_logger("scheduler.runner")
@@ -172,6 +175,7 @@ def _inject_canary(redis) -> None:
     })
     try:
         redis.lpush(QUEUE_READY_MEDIUM, payload)
+        record_injected(redis)  # lets /health notice a canary that is never processed
         logger.info("Canary injected", extra={"canary_id": canary_id})
     except Exception as e:
         logger.error("Failed to inject canary: %s", e)
@@ -211,6 +215,7 @@ def start_scheduler(redis=None):
         last_recovery = time.monotonic()
         last_watchdog = 0.0  # run on the first cycle: catches jobs orphaned during a failover
         last_canary = 0.0  # inject on first cycle
+        last_retention = time.monotonic()  # first pass one interval after becoming leader
         backpressure_active = False
 
         while not SHUTDOWN:
@@ -304,6 +309,17 @@ def start_scheduler(redis=None):
                         deliver_pending_webhooks(db, r)
                         cleanup_old_deliveries(db)
                     last_recovery = now
+
+                # Retention (hourly by default). Isolated: a failure here is
+                # logged and retried next interval; it never fails the cycle.
+                if now - last_retention >= RETENTION_INTERVAL:
+                    last_retention = now
+                    try:
+                        run_retention(db)
+                    except Exception as e:
+                        db.rollback()
+                        scheduler_loop_errors_total.labels(stage="retention").inc()
+                        logger.error("Retention pass failed: %s", e, exc_info=True)
                 cycle_ok = True
 
             except Exception as e:

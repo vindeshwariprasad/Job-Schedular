@@ -23,7 +23,9 @@ from services.idempotency_service import (
     validate_idempotency_key,
 )
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.client_ip import client_ip
 from utils.pagination import CursorParams, cursor_params, paginate
 from utils.sql import LIKE_ESCAPE_CHAR, escape_like
 
@@ -205,6 +207,27 @@ async def list_jobs(
     return page.to_dict(enriched)
 
 
+async def _replay_idempotent_job(
+    db: AsyncSession, existing: Job, payload_hash: str, user_id: int, key: str,
+) -> dict:
+    """Return the job an Idempotency-Key already created (or reject a different body)."""
+    if existing.idempotency_hash and existing.idempotency_hash != payload_hash:
+        raise api_error(ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH, status_code=422)
+    deps_map = await _load_dependencies_for_jobs(db, [existing.id])
+    response = _enrich_job_response(existing, deps_map.get(existing.id, []))
+    try:  # refill the Redis fast path (it may have lost the key)
+        store_idempotency_response(redis_client, user_id, key, payload_hash, response)
+    except Exception:
+        logger.debug("Could not re-cache idempotency response")
+    logger.info("Idempotency hit (database) for user %d", user_id)
+    return response
+
+
+async def _job_by_idempotency_key(db: AsyncSession, user_id: int, key: str) -> Job | None:
+    result = await db.execute(select(Job).where(Job.user_id == user_id, Job.idempotency_key == key))
+    return result.scalar_one_or_none()
+
+
 @router.post(
     "",
     summary="Create a job",
@@ -257,6 +280,13 @@ async def create_job(
             # IdempotencyResult.NEW — proceed to create
             idem_active = True
 
+        # Durable check: Redis is only the fast path. If it lost the key (restart
+        # without persistence) or is down, Postgres still knows which job this
+        # key created, so a client retry never creates a duplicate.
+        existing = await _job_by_idempotency_key(db, current_user.id, idempotency_key)
+        if existing is not None:
+            return await _replay_idempotent_job(db, existing, payload_hash, current_user.id, idempotency_key)
+
     # --- Dependency validation ---
     await _validate_dependencies_async(db, current_user.id, payload.depends_on_job_ids)
 
@@ -277,10 +307,21 @@ async def create_job(
         priority=payload.priority,
         rate_limit_per_min=payload.rate_limit_per_min,
         webhook_url=payload.webhook_url,
+        idempotency_key=idempotency_key,
+        idempotency_hash=payload_hash or None,
     )
 
     db.add(job)
-    await db.flush()  # Get job.id before creating dependency rows
+    try:
+        await db.flush()  # Get job.id before creating dependency rows
+    except IntegrityError:
+        # A concurrent request with the same Idempotency-Key won the race (the
+        # unique (user_id, idempotency_key) index): return its job instead.
+        await db.rollback()
+        existing = await _job_by_idempotency_key(db, current_user.id, idempotency_key or "")
+        if idempotency_key is None or existing is None:
+            raise
+        return await _replay_idempotent_job(db, existing, payload_hash, current_user.id, idempotency_key)
 
     # --- Create dependency rows ---
     if payload.depends_on_job_ids:
@@ -313,7 +354,7 @@ async def create_job(
         resource_type="job",
         resource_id=str(job.id),
         detail=f"Created job '{job.name}' (type={job.task_type}, priority={job.priority})",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
 
@@ -492,7 +533,7 @@ async def delete_job(
         resource_type="job",
         resource_id=str(job_id),
         detail=detail_msg,
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
 

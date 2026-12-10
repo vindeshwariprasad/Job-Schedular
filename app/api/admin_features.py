@@ -7,6 +7,7 @@ from logging_config import get_logger
 from pydantic import BaseModel
 from services.audit_service import record_audit
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.client_ip import client_ip
 from utils.feature_flags import FLAG_REGISTRY, get_all_flags, set_feature_flag
 
 logger = get_logger("api.admin_features")
@@ -63,7 +64,7 @@ async def toggle_feature(
         resource_type="feature_flag",
         resource_id=flag_name,
         detail=f"Changed {flag_name}: {old_display} -> {str(payload.enabled).lower()}",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
 

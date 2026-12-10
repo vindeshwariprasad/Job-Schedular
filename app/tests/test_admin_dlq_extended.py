@@ -311,6 +311,28 @@ class TestExecutionsFilter:
         assert seen == [f"pag-{i}" for i in range(9, -1, -1)]
 
 
+class TestDLQListPath:
+    """The DLQ list must answer on both path forms WITHOUT a redirect.
+
+    A redirect broke the DLQ page in the Docker deployment (nginx + browser
+    followed it to the wrong host/port), so a 307 here is a regression.
+    """
+
+    @pytest.mark.parametrize("path", ["/api/v1/admin/dlq", "/api/v1/admin/dlq/"])
+    def test_no_redirect_and_same_data(self, client, test_db, path):
+        headers = _register(client, "slashuser", "slash@example.com")
+        user = test_db.query(User).filter_by(username="slashuser").one()
+        job = Job(user_id=user.id, name="SlashJob", task_type="math", payload={"expression": "1"})
+        test_db.add(job)
+        test_db.commit()
+        test_db.add(DeadLetterJob(job_id=job.id, execution_id="slash-1", payload="{}", error="boom"))
+        test_db.commit()
+
+        r = client.get(path, headers=headers, follow_redirects=False)
+        assert r.status_code == 200, f"{path} -> {r.status_code} {r.headers.get('location')}"
+        assert [i["execution_id"] for i in r.json()["items"]] == ["slash-1"]
+
+
 class TestExecutionPublicShape:
     def test_result_is_returned_and_internal_fields_are_not(self, client, test_db):
         headers = _register(client)

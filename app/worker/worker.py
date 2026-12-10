@@ -28,6 +28,7 @@ from config import (
     validate_heartbeat_config,
 )
 from constants import (
+    CANARY_STATUS_KEY,
     QUEUE_FAILED,
     QUEUE_PROCESSING,
     QUEUE_READY_HIGH,
@@ -65,6 +66,7 @@ from redis.exceptions import RedisError
 from services.event_service import emit_event_sync
 from services.execution_lifecycle import move_to_dlq, publish_execution_update, queue_payload
 from sqlalchemy import func
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 from utils.outbound import BlockedDestinationError
 from utils.results import serialize_result
@@ -75,7 +77,6 @@ from worker.heartbeat import HeartbeatManager
 logger = get_logger("worker")
 
 PUBSUB_CHANNEL = "execution:updates"
-CANARY_STATUS_KEY = "canary:status"
 
 # Unique per worker process (and per restart): recorded on every execution it
 # runs, and used to scope heartbeats to rows this process actually owns.
@@ -245,7 +246,10 @@ def handle_task(task: str | bytes) -> None:
 
         try:
             process_execution(db, redis_client, execution_id, trace_id=trace_id)
+            _db_backoff.success()
         except Exception as e:
+            if _is_db_connection_error(e):
+                _db_backoff.failure()  # pauses claiming in worker_loop
             logger.error(
                 "Worker error: %s", e,
                 extra={"execution_id": execution_id, "trace_id": trace_id},
@@ -269,6 +273,53 @@ IDLE_POLL_MIN = 0.1
 # Redis outage: back off exponentially up to this cap instead of crashing.
 REDIS_BACKOFF_MIN = 1.0
 REDIS_BACKOFF_MAX = 30.0
+
+
+class _DatabaseBackoff:
+    """Pause claiming while the database is unreachable.
+
+    Without this, a database outage made the worker claim a job, fail to
+    reach Postgres, push it back and claim it again: ~7-10 error lines per
+    second, nothing gained. Connection errors back off exponentially
+    (1 s -> 30 s, like Redis errors); the first success resets it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._delay = 0.0
+        self._until = 0.0
+
+    def failure(self) -> float:
+        with self._lock:
+            first = self._delay == 0
+            self._delay = min(max(self._delay * 2, REDIS_BACKOFF_MIN), REDIS_BACKOFF_MAX)
+            self._until = time.monotonic() + self._delay
+            delay = self._delay
+        worker_loop_errors_total.labels(kind="database").inc()
+        if first:
+            logger.error("Database unreachable; pausing job claims (backing off up to %.0fs)", REDIS_BACKOFF_MAX)
+        return delay
+
+    def success(self) -> None:
+        with self._lock:
+            if self._delay:
+                logger.info("Database reachable again; resuming job claims")
+            self._delay = 0.0
+            self._until = 0.0
+
+    def remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._until - time.monotonic())
+
+
+_db_backoff = _DatabaseBackoff()
+
+
+def _is_db_connection_error(exc: BaseException) -> bool:
+    """Connection-level database failures (not a job's own errors)."""
+    if isinstance(exc, OperationalError | InterfaceError | DisconnectionError):
+        return True
+    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
 
 
 def _claim_next_task(redis: Redis) -> str | None:
@@ -318,6 +369,11 @@ def worker_loop(redis: Redis) -> None:
         # If all threads are busy, wait briefly before polling again
         if len(futures) >= MAX_WORKERS:
             time.sleep(0.1)
+            continue
+
+        # Database unreachable: don't claim jobs we can't run (see _DatabaseBackoff).
+        if (wait := _db_backoff.remaining()) > 0:
+            _sleep_unless_shutdown(wait)
             continue
 
         try:

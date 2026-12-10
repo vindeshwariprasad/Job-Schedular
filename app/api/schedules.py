@@ -17,6 +17,7 @@ from schemas.schedule import (
 from services.audit_service import record_audit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.client_ip import client_ip
 from utils.cron import CronSchedule, CronValidationError, validate_cron
 
 router = APIRouter(prefix="/jobs", tags=["schedules"])
@@ -104,7 +105,7 @@ async def create_schedule(
         resource_type="schedule",
         resource_id=str(job_id),
         detail=f"Created schedule for job {job_id} (cron='{cron.expression}')",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
     await db.refresh(schedule)
@@ -160,7 +161,7 @@ async def pause_schedule(
         resource_type="schedule",
         resource_id=str(job_id),
         detail=f"Paused schedule for job {job_id}",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
     await db.refresh(schedule)
@@ -200,7 +201,7 @@ async def resume_schedule(
         resource_type="schedule",
         resource_id=str(job_id),
         detail=f"Resumed schedule for job {job_id}",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.commit()
     await db.refresh(schedule)
@@ -232,7 +233,7 @@ async def delete_schedule(
         resource_type="schedule",
         resource_id=str(job_id),
         detail=f"Deleted schedule for job {job_id}",
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
     )
     await db.delete(schedule)
     await db.commit()

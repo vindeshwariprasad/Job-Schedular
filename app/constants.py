@@ -22,6 +22,9 @@ ALL_DELAYED_QUEUES = list(DELAYED_TO_READY)
 QUEUE_PROCESSING = "queue:processing"
 QUEUE_FAILED = "queue:failed"
 
+# ─── Canary: shared status hash (see utils/canary_status.py) ──
+CANARY_STATUS_KEY = "canary:status"
+
 # ─── Job dependency limits ────────────────────────────
 MAX_DEPENDENCY_PARENTS = 3
 

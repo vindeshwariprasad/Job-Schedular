@@ -60,6 +60,12 @@ class Execution(Base):
             "heartbeat_at",
             postgresql_where=text("status = 'RUNNING'"),
         ),
+        # Retention job: old terminal rows only (see scheduler/retention.py).
+        Index(
+            "ix_executions_finished_terminal",
+            "finished_at",
+            postgresql_where=text("status IN ('SUCCESS', 'FAILED')"),
+        ),
         # Partial index for the BLOCKED execution sweep (created in add_job_dependencies migration)
         Index(
             "ix_executions_status_blocked",

@@ -111,12 +111,38 @@ class TestHappyPath:
         run(api, register=True)
         assert ("POST", "/api/v1/auth/register") not in api.calls
 
-    def test_optional_frontend_check(self):
-        api = FakeAPI()
-        fe = httpx.Client(transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, text='<div id="root"></div>')), base_url="http://fe")
-        report = run(api, frontend=fe)
+    @staticmethod
+    def _frontend(dlq_status=200, metrics_status=200):
+        def handler(r):
+            if r.url.path == "/api/v1/worker/metrics":
+                if metrics_status != 200:  # e.g. the old proxy to localhost inside the API container
+                    return httpx.Response(metrics_status, json={"detail": {"error_code": "INTERNAL_ERROR"}})
+                return httpx.Response(200, text="# HELP job_executions_total x\njob_executions_total 1.0\n")
+            if r.url.path == "/api/v1/admin/dlq":
+                if dlq_status != 200:  # e.g. the old redirect to the wrong host/port
+                    return httpx.Response(dlq_status, headers={"location": "http://127.0.0.1/api/v1/admin/dlq/"})
+                assert r.headers.get("authorization", "").startswith("Bearer ")
+                return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, text='<div id="root"></div>')
+        return httpx.Client(transport=httpx.MockTransport(handler), base_url="http://fe")
+
+    def test_optional_frontend_checks(self):
+        report = run(FakeAPI(), frontend=self._frontend())
         assert ("frontend serves the app", True) in names(report)
+        assert ("frontend proxy serves the API (DLQ list, no redirect)", True) in names(report)
+        assert ("dashboard worker metrics load through the frontend proxy", True) in names(report)
+        assert report.ok
+
+    @pytest.mark.parametrize("status", [500, 503])
+    def test_unreachable_worker_metrics_fail_the_smoke_test(self, status):
+        report = run(FakeAPI(), frontend=self._frontend(metrics_status=status))
+        assert ("dashboard worker metrics load through the frontend proxy", False) in names(report)
+        assert not report.ok
+
+    def test_redirect_through_the_frontend_proxy_fails_the_smoke_test(self):
+        report = run(FakeAPI(), frontend=self._frontend(dlq_status=307))
+        assert ("frontend proxy serves the API (DLQ list, no redirect)", False) in names(report)
+        assert not report.ok
 
 
 class TestFailures:

@@ -11,18 +11,18 @@ from api.admin_audit import router as admin_audit_router
 from api.admin_dlq import router as admin_dlq_router
 from api.admin_features import router as admin_features_router
 from api.admin_users import router as admin_users_router
-from auth import decode_token
+from auth import decode_token, user_for_token
 from config import API_RATE_LIMIT, API_RATE_WINDOW, AUTH_RATE_LIMIT, AUTH_RATE_WINDOW, TRUSTED_PROXY_COUNT
-from db.session import async_engine
+from db.session import async_engine, get_db
 from errors import ErrorCode
-from fastapi import APIRouter, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from logging_config import get_logger
 from metrics.prometheus import (
+    api_rate_limit_fail_open_total,
     api_rate_limit_redis_failures_total,
     api_rate_limit_rejections_total,
-    canary_healthy,
     redis_up,
 )
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
@@ -30,8 +30,13 @@ from queues.rate_limiter import check_rate_limit
 from queues.redis_client import redis_client
 from redis.exceptions import RedisError
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from utils.canary_status import canary_status
+from utils.client_ip import client_ip
+from utils.feature_flags import is_feature_enabled
 from websocket.connection_manager import manager as ws_manager
 from websocket.redis_listener import listen_to_execution_updates
 
@@ -41,6 +46,7 @@ _uvicorn_logger = logging.getLogger("uvicorn.error")
 # ─── Paths that bypass rate limiting ──────────
 _SKIP_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
 _AUTH_PATHS = frozenset({"/api/v1/auth/login", "/api/v1/auth/register"})
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 # ─── Helpers ──────────────────────────────────
@@ -54,14 +60,8 @@ def _validate_uuid(value: str) -> str:
 
 
 def _get_client_ip(request: Request) -> str:
-    """Extract the real client IP, respecting trusted proxies."""
-    if TRUSTED_PROXY_COUNT > 0:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            parts = [p.strip() for p in forwarded.split(",")]
-            idx = max(0, len(parts) - TRUSTED_PROXY_COUNT - 1)
-            return parts[idx]
-    return request.client.host if request.client else "unknown"
+    """The real client IP, respecting trusted proxies (see utils/client_ip.py)."""
+    return client_ip(request, TRUSTED_PROXY_COUNT) or "unknown"
 
 
 # ─── Correlation ID Middleware ────────────────
@@ -132,6 +132,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
         except (ConnectionError, TimeoutError, RedisError) as exc:
             api_rate_limit_redis_failures_total.inc()
+            # Reads fail OPEN: without Redis we can't count requests, but taking
+            # the whole API down (dashboards, lists, health views) is worse than
+            # serving reads unthrottled for a while. Writes and login/register
+            # stay fail-CLOSED: limits on state changes and brute-force
+            # protection are never silently bypassed.
+            if request.method in _SAFE_METHODS and path not in _AUTH_PATHS:
+                api_rate_limit_fail_open_total.inc()
+                logger.warning("Redis unavailable for rate limiting; serving %s %s unthrottled", request.method, path)
+                return await call_next(request)
             logger.error("Redis unavailable for API rate limiting: %s", exc, exc_info=True)
             return JSONResponse(
                 status_code=503,
@@ -257,7 +266,14 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ─── Health Check ──────────────────────────────
 @app.get("/health", tags=["monitoring"])
 async def health_check():
-    checks = {"status": "healthy", "postgres": "up", "redis": "up", "canary": "healthy"}
+    """Liveness of this API's dependencies, plus the job pipeline's canary.
+
+    The HTTP status depends only on Postgres and Redis: those are what this
+    process needs to serve requests. The canary reports the scheduler ->
+    queue -> worker pipeline; it's informational, so a load balancer doesn't
+    pull healthy API instances because workers are down.
+    """
+    checks = {"status": "healthy", "postgres": "up", "redis": "up", "canary": "unknown"}
     is_healthy = True
 
     try:
@@ -275,10 +291,10 @@ async def health_check():
         redis_up.set(0)
         is_healthy = False
 
-    # Canary pipeline health (gauge: 1=healthy, 0=unhealthy)
-    if canary_healthy._value.get() == 0:
-        checks["canary"] = "unhealthy"
-        is_healthy = False
+    if checks["redis"] == "up":
+        checks["canary"] = (
+            canary_status(redis_client) if is_feature_enabled("CANARY_ENABLED", redis_client) else "disabled"
+        )
 
     if not is_healthy:
         checks["status"] = "unhealthy"
@@ -312,11 +328,20 @@ async def metrics():
 
 # ─── WebSocket ────────────────────────────────
 @app.websocket("/ws/executions")
-async def websocket_executions(websocket: WebSocket, token: str = Query(...)):
-    user_id = decode_token(token)
-    if user_id is None:
+async def websocket_executions(
+    websocket: WebSocket, token: str = Query(...), db: AsyncSession = Depends(get_db),
+):
+    # Same check as every API endpoint: valid signature, user still exists,
+    # token not revoked (a signature-only check let revoked tokens subscribe).
+    try:
+        user_id = (await user_for_token(token, db)).id
+    except StarletteHTTPException:
         await websocket.close(code=4001, reason="Invalid or expired token")
         return
+    finally:
+        # Release the DB connection now: the socket may stay open for hours,
+        # and holding a pooled connection per dashboard would exhaust the pool.
+        await db.close()
 
     await ws_manager.connect(user_id, websocket)
     try:

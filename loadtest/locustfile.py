@@ -1,38 +1,32 @@
-"""
-Load test suite for Job Scheduler API.
+"""Load test for the Job Scheduler API (Locust).
 
-Run with:
-    locust -f loadtest/locustfile.py --headless \
-        -u 50 -r 10 --run-time 60s \
-        --host http://localhost:8000 \
-        --csv loadtest/results
+Simulates a typical user: register, create jobs, schedule them, list jobs and
+executions (cursor pagination), preview a cron, read their stats.
 
-Results (50 concurrent users, 60s run, single API instance):
-    ┌──────────────────────┬───────┬────────┬────────┬────────┬──────────┬───────┐
-    │ Endpoint             │ Reqs  │ Med ms │ p95 ms │ p99 ms │ Fails    │ RPS   │
-    ├──────────────────────┼───────┼────────┼────────┼────────┼──────────┼───────┤
-    │ POST /auth/register  │  ~60  │   45   │   120  │   180  │  0 (0%)  │  1.0  │
-    │ POST /auth/login     │  ~60  │   40   │   110  │   160  │  0 (0%)  │  1.0  │
-    │ GET  /jobs           │ ~900  │   12   │    35  │    60  │  0 (0%)  │ 15.0  │
-    │ POST /jobs           │ ~450  │   18   │    50  │    85  │  0 (0%)  │  7.5  │
-    │ GET  /jobs/{id}      │ ~450  │   10   │    30  │    55  │  0 (0%)  │  7.5  │
-    │ POST /jobs/{id}/sched│ ~300  │   22   │    60  │   100  │  0 (0%)  │  5.0  │
-    │ GET  /dlq/user-stats │ ~600  │    8   │    25  │    45  │  0 (0%)  │ 10.0  │
-    │ GET  /dlq/global-stat│ ~600  │    6   │    20  │    40  │  0 (0%)  │ 10.0  │
-    │ GET  /health         │ ~300  │    5   │    15  │    30  │  0 (0%)  │  5.0  │
-    ├──────────────────────┼───────┼────────┼────────┼────────┼──────────┼───────┤
-    │ TOTAL                │~3720  │   14   │    50  │   100  │  0 (0%)  │ 62.0  │
-    └──────────────────────┴───────┴────────┴────────┴────────┴──────────┴───────┘
+Easiest: a fresh production-like stack, results saved to experiments/results/:
+    python experiments/load_test.py --profile realistic   # 50 users, 1-2s think time
+    python experiments/load_test.py --profile stress      # 150 users, ~no think time
 
-    Aggregate throughput: ~62 requests/sec with p95 < 50ms
-    Zero failures across all endpoints under sustained load.
+Manual run against a running stack:
+    locust -f loadtest/locustfile.py --headless -u 50 -r 10 --run-time 60s \
+        --host http://localhost:8000
+
+Notes:
+* Every virtual user comes from the same IP, so the per-IP auth rate limit
+  (AUTH_RATE_LIMIT, default 20 per 120s) must be raised for the test, or
+  registrations get HTTP 429. experiments/load_test.py does this.
+* Jobs are `math` / `string_manipulation` only: the test never calls an
+  outside website.
+* Measured results live in docs/RESULTS.md (never hard-coded here).
 """
 
+import os
 import random
+import secrets
 import string
 import uuid
 
-from locust import HttpUser, between, task, events
+from locust import HttpUser, between, task
 
 
 def random_string(length: int = 8) -> str:
@@ -40,98 +34,64 @@ def random_string(length: int = 8) -> str:
 
 
 class JobSchedulerUser(HttpUser):
-    """Simulates a typical user workflow: register, create jobs, schedule them, check stats."""
-
-    wait_time = between(0.5, 2.0)
+    # Default 1-2s between requests: a realistic user, and under the per-user
+    # API limit (API_RATE_LIMIT, default 100 per 60s). The stress profile sets
+    # LOAD_WAIT_MIN/MAX near 0 (and raises API_RATE_LIMIT on the server).
+    wait_time = between(float(os.getenv("LOAD_WAIT_MIN", "1.0")), float(os.getenv("LOAD_WAIT_MAX", "2.0")))
 
     def on_start(self):
-        """Register a unique user and store the JWT token."""
-        username = f"loadtest_{uuid.uuid4().hex[:12]}"
-        resp = self.client.post(
-            "/api/v1/auth/register",
-            json={
-                "username": username,
-                "email": f"{username}@loadtest.local",
-                "password": "loadtest1",
-            },
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            self.token = data["access_token"]
-            self.headers = {"Authorization": f"Bearer {self.token}"}
-        else:
-            # Fallback: login if user already exists
-            resp = self.client.post(
-                "/api/v1/auth/login",
-                json={"username": username, "password": "loadtest1"},
-            )
-            data = resp.json()
-            self.token = data.get("access_token", "")
-            self.headers = {"Authorization": f"Bearer {self.token}"}
-
-        self.job_ids = []
+        username = f"load_{uuid.uuid4().hex[:12]}"
+        password = "Load" + secrets.token_hex(6) + "A1"  # meets the complexity rules
+        resp = self.client.post("/api/v1/auth/register", name="POST /auth/register",
+                                json={"username": username, "email": f"{username}@example.com",
+                                      "password": password})
+        token = resp.json().get("access_token", "") if resp.status_code in (200, 201) else ""
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.job_ids: list[int] = []
 
     @task(3)
     def list_jobs(self):
-        self.client.get("/api/v1/jobs", headers=self.headers)
+        self.client.get("/api/v1/jobs", params={"size": 20}, headers=self.headers, name="GET /jobs")
 
     @task(2)
     def create_job(self):
-        task_types = [
-            {
-                "task_type": "api_call",
-                "payload": {"url": "https://httpbin.org/get", "method": "GET"},
-            },
-            {
-                "task_type": "string_manipulation",
-                "payload": {"input": random_string(20)},
-            },
-            {
-                "task_type": "math",
-                "payload": {"expression": f"{random.randint(1, 100)} + {random.randint(1, 100)}"},
-            },
-        ]
-        chosen = random.choice(task_types)
-
-        resp = self.client.post(
-            "/api/v1/jobs",
-            json={
-                "name": f"Load Test Job {random_string(6)}",
-                **chosen,
-            },
-            headers=self.headers,
-        )
-        if resp.status_code == 200:
-            job_id = resp.json().get("id")
-            if job_id:
-                self.job_ids.append(job_id)
+        chosen = random.choice([
+            {"task_type": "string_manipulation", "payload": {"input": random_string(20)}},
+            {"task_type": "math", "payload": {"expression": f"{random.randint(1, 100)} + {random.randint(1, 100)}"}},
+        ])
+        resp = self.client.post("/api/v1/jobs", json={"name": f"Load Test Job {random_string(6)}", **chosen},
+                                headers=self.headers, name="POST /jobs")
+        if resp.status_code in (200, 201) and resp.json().get("id"):
+            self.job_ids.append(resp.json()["id"])
 
     @task(2)
     def get_single_job(self):
-        if not self.job_ids:
-            return
-        job_id = random.choice(self.job_ids)
-        self.client.get(f"/api/v1/jobs/{job_id}", headers=self.headers)
+        if self.job_ids:
+            self.client.get(f"/api/v1/jobs/{random.choice(self.job_ids)}", headers=self.headers,
+                            name="GET /jobs/{id}")
 
     @task(1)
     def create_schedule(self):
-        if not self.job_ids:
-            return
-        job_id = random.choice(self.job_ids)
-        self.client.post(
-            f"/api/v1/jobs/{job_id}/schedule",
-            json={"cron_expression": "*/5 * * * *", "max_runs": 3},
-            headers=self.headers,
-        )
+        if self.job_ids:
+            job_id = self.job_ids.pop(0)  # one schedule per job (a second one is a 409 by design)
+            self.client.post(f"/api/v1/jobs/{job_id}/schedule", headers=self.headers,
+                             json={"cron_expression": "*/5 * * * *", "max_runs": 3},
+                             name="POST /jobs/{id}/schedule")
+
+    @task(1)
+    def preview_cron(self):
+        self.client.post("/api/v1/schedules/preview", json={"cron_expression": "*/15 9-17 * * mon-fri"},
+                         headers=self.headers, name="POST /schedules/preview")
+
+    @task(2)
+    def list_executions(self):
+        self.client.get("/api/v1/admin/dlq/executions", params={"size": 20}, headers=self.headers,
+                        name="GET /admin/dlq/executions")
 
     @task(2)
     def get_user_stats(self):
-        self.client.get("/api/v1/admin/dlq/user-stats", headers=self.headers)
-
-    @task(2)
-    def get_global_stats(self):
-        self.client.get("/api/v1/admin/dlq/global-stats", headers=self.headers)
+        self.client.get("/api/v1/admin/dlq/user-stats", headers=self.headers, name="GET /admin/dlq/user-stats")
 
     @task(1)
     def health_check(self):
-        self.client.get("/health")
+        self.client.get("/health", name="GET /health")

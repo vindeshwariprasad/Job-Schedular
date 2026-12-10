@@ -46,6 +46,9 @@ services:
     ports:
       - "8000:8000"
     env_file: .env.docker
+    environment:
+      # Dashboard metrics are proxied from the worker; "localhost" would be the API itself.
+      WORKER_METRICS_URL: http://worker:9101
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -170,6 +170,13 @@ class FakeRedis:
         h[str(field)] = str(value)
         return 1
 
+    def hsetnx(self, key, field, value):
+        h = self._hashes.setdefault(key, {})
+        if str(field) in h:
+            return 0
+        h[str(field)] = str(value)
+        return 1
+
     def hget(self, key, field):
         h = self._hashes.get(key, {})
         return h.get(str(field))
