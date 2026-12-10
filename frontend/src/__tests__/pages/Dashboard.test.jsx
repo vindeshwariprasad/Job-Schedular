@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -16,11 +16,15 @@ vi.mock("../../api/auth", () => ({
   },
 }));
 
+const OK_METRICS = {
+  data: { executions: 500, success: 400, failures: 80, dlq: 20, queueReady: 7, queueProcessing: 3, queueFailed: 2,
+          readyHigh: 4, readyMedium: 2, readyLow: 1 },
+  isLoading: false,
+};
+const mocks = vi.hoisted(() => ({ metrics: null }));
+
 vi.mock("../../hooks/useMetrics", () => ({
-  useMetrics: () => ({
-    data: { executions: 500, success: 400, failures: 80, dlq: 20, queueReady: 5, queueProcessing: 3, queueFailed: 2 },
-    isLoading: false,
-  }),
+  useMetrics: () => mocks.metrics,
 }));
 
 vi.mock("../../hooks/useUserStats", () => ({
@@ -59,6 +63,10 @@ function renderDashboard() {
 }
 
 describe("Dashboard Page", () => {
+  beforeEach(() => {
+    mocks.metrics = OK_METRICS;
+  });
+
   it("renders dashboard header", () => {
     renderDashboard();
     expect(screen.getByText("Dashboard")).toBeInTheDocument();
@@ -102,5 +110,32 @@ describe("Dashboard Page", () => {
     renderDashboard();
     const link = screen.getByText(/View all/);
     expect(link.closest("a")).toHaveAttribute("href", "/executions");
+  });
+
+  it("a failing worker-metrics source shows dashes, not a page-wide loading skeleton", () => {
+    // No data and a past error: exactly the state that used to blank the whole page.
+    mocks.metrics = { data: undefined, isLoading: true, errorUpdatedAt: 1700000000000 };
+    renderDashboard();
+    expect(screen.getByRole("status")).toHaveTextContent("Worker metrics unavailable");
+    expect(screen.getByText("Total Executions")).toBeInTheDocument();   // KPIs still shown
+    expect(screen.getByText("Recent Executions")).toBeInTheDocument();  // table still shown
+    expect(screen.getByText("Worker Load").closest("div")).toHaveTextContent("—");
+  });
+
+  it("while worker metrics load for the first time, only the queue section waits", () => {
+    mocks.metrics = { data: undefined, isLoading: true, errorUpdatedAt: 0 };
+    renderDashboard();
+    expect(screen.getByText("Total Executions")).toBeInTheDocument();
+    expect(screen.getByText("Recent Executions")).toBeInTheDocument();
+    expect(screen.queryByText("Worker Load")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("High / Medium / Low cards show the per-priority ready counts (not always 0)", () => {
+    renderDashboard();
+    const card = (title) => screen.getByText(title).parentElement.parentElement;
+    expect(card("Ready — High")).toHaveTextContent("4");
+    expect(card("Ready — Medium")).toHaveTextContent("2");
+    expect(card("Ready — Low")).toHaveTextContent("1");
   });
 });

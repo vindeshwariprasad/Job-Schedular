@@ -93,6 +93,12 @@ describe("Executions Page", () => {
     });
   });
 
+  it("offers each execution's event timeline (it was built but never shown before)", async () => {
+    renderExecutions();
+    expect(await screen.findByRole("columnheader", { name: "Timeline" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Show timeline for / }).length).toBeGreaterThan(0);
+  });
+
   it("changes filter and refetches from the first page", async () => {
     const { getExecutions } = await import("../../api/executions");
     const user = setupUser();

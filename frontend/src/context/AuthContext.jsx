@@ -4,6 +4,7 @@ import {
   login as apiLogin,
   register as apiRegister,
   getMe,
+  logoutEverywhere as apiLogoutEverywhere,
 } from "../api/auth";
 
 const AuthContext = createContext(null);
@@ -61,6 +62,15 @@ export function AuthProvider({ children }) {
   };
 
   const logout = () => {
+    // Best effort: revoke the token server-side; sign out locally regardless
+    // (offline, or the token already expired).
+    if (localStorage.getItem("token")) {
+      try {
+        Promise.resolve(apiLogoutEverywhere()).catch(() => {});
+      } catch {
+        // never let a failed revoke block signing out
+      }
+    }
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     setUser(null);

@@ -1,13 +1,9 @@
 import { describe, it, expect } from "vitest";
+import { parseMetric, selectMetrics } from "../../hooks/useMetrics";
 
-// Test the parseMetric logic directly since hooks need special rendering
-describe("useMetrics - parseMetric logic", () => {
-  function parseMetric(text, name) {
-    const regex = new RegExp(`^${name}\\s+(\\d+(\\.\\d+)?)$`, "m");
-    const match = text.match(regex);
-    return match ? Number(match[1]) : 0;
-  }
-
+// Tests the REAL parsing code (previously a copy of it lived in this file, so
+// a bug in the hook could never fail these tests).
+describe("useMetrics - parseMetric / selectMetrics", () => {
   const metricsText = `# HELP job_executions_total Total
 # TYPE job_executions_total counter
 job_executions_total 500
@@ -69,5 +65,32 @@ queue_failed_size 2
 
   it("parses decimal values", () => {
     expect(parseMetric("some_metric 3.14", "some_metric")).toBe(3.14);
+  });
+
+  const withPriorities = metricsText + `# HELP queue_ready_priority_size Per priority
+# TYPE queue_ready_priority_size gauge
+queue_ready_priority_size{priority="high"} 4.0
+queue_ready_priority_size{priority="medium"} 2.0
+queue_ready_priority_size{priority="low"} 1.0
+`;
+
+  it("parses a labelled sample (per-priority ready queues)", () => {
+    expect(parseMetric(withPriorities, "queue_ready_priority_size", '{priority="high"}')).toBe(4);
+    expect(parseMetric(withPriorities, "queue_ready_priority_size", '{priority="low"}')).toBe(1);
+  });
+
+  it("an unlabelled name doesn't accidentally match a labelled sample", () => {
+    expect(parseMetric(withPriorities, "queue_ready_priority_size")).toBe(0);
+  });
+
+  it("selectMetrics returns the per-priority counts the dashboard cards show", () => {
+    const m = selectMetrics(withPriorities);
+    expect([m.readyHigh, m.readyMedium, m.readyLow]).toEqual([4, 2, 1]);
+    expect(m.queueReady).toBe(5);
+  });
+
+  it("missing per-priority samples read as 0", () => {
+    const m = selectMetrics(metricsText);
+    expect([m.readyHigh, m.readyMedium, m.readyLow]).toEqual([0, 0, 0]);
   });
 });

@@ -4,6 +4,7 @@ import {
   getCoreRowModel,
   flexRender,
 } from "@tanstack/react-table";
+import EventTimeline from "./EventTimeline";
 
 const statusConfig = {
   PENDING: {
@@ -77,7 +78,11 @@ function ResultCell({ value }) {
   );
 }
 
-export default function ExecutionTable({ executions }) {
+// showTimeline: adds a per-row "Timeline" toggle that expands the execution's
+// event history (started, retries, recovered, webhook events...) under the row.
+export default function ExecutionTable({ executions, showTimeline = false }) {
+  const [openId, setOpenId] = React.useState(null);
+
   const columns = React.useMemo(
     () => [
       {
@@ -140,8 +145,31 @@ export default function ExecutionTable({ executions }) {
             ? new Date(getValue()).toLocaleString()
             : "-",
       },
+      ...(showTimeline
+        ? [
+            {
+              id: "timeline",
+              header: "Timeline",
+              cell: ({ row }) => {
+                const id = row.original.execution_id;
+                const open = openId === id;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setOpenId(open ? null : id)}
+                    aria-expanded={open}
+                    aria-label={`${open ? "Hide" : "Show"} timeline for ${id}`}
+                    className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {open ? "Hide" : "Timeline"}
+                  </button>
+                );
+              },
+            },
+          ]
+        : []),
     ],
-    []
+    [showTimeline, openId]
   );
 
   const table = useReactTable({
@@ -173,7 +201,8 @@ export default function ExecutionTable({ executions }) {
 
         <tbody>
           {table.getRowModel().rows.map(row => (
-            <tr key={row.id} className="border-t border-gray-100 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800/50">
+            <React.Fragment key={row.id}>
+            <tr className="border-t border-gray-100 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800/50">
               {row.getVisibleCells().map(cell => (
                 <td key={cell.id} className="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">
                   {flexRender(
@@ -184,6 +213,14 @@ export default function ExecutionTable({ executions }) {
                 </td>
               ))}
             </tr>
+            {showTimeline && openId === row.original.execution_id && (
+              <tr className="bg-gray-50 dark:bg-gray-800/40">
+                <td colSpan={columns.length} className="px-4 pb-4 pt-1">
+                  <EventTimeline executionId={openId} />
+                </td>
+              </tr>
+            )}
+            </React.Fragment>
           ))}
 
           {executions?.length === 0 && (

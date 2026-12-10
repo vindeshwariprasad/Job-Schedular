@@ -45,3 +45,7 @@ export const login = (username, password) =>
   api.post("/auth/login", { username, password }).then((res) => res.data);
 
 export const getMe = () => api.get("/auth/me").then((res) => res.data);
+
+// Revokes every token of the current user on the server (all devices), so a
+// copied/stolen token stops working too - not just this browser's copy.
+export const logoutEverywhere = () => api.post("/auth/logout");

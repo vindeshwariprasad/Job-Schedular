@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Test coverage reports (npm run test:coverage)
+coverage
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

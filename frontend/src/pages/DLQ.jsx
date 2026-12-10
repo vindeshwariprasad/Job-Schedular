@@ -36,11 +36,35 @@ function SkeletonTable() {
   );
 }
 
+// A failed request must never look like an empty DLQ: an operator would
+// conclude nothing failed (this happened when the list request broke behind
+// nginx while the stats still showed failures).
+function LoadError({ onRetry }) {
+  return (
+    <div
+      role="alert"
+      className="bg-white dark:bg-gray-900 rounded-xl shadow border border-red-200 dark:border-red-900 p-6 text-center"
+    >
+      <p className="font-medium text-red-700 dark:text-red-400">Couldn't load the dead letter queue.</p>
+      <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+        The failed executions are still stored; this is a loading problem, not an empty queue.
+      </p>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="mt-4 px-4 py-2 text-sm font-medium rounded-lg bg-red-600 text-white hover:bg-red-700"
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
 export default function DLQ() {
   const pagination = useCursorPagination();
   const { cursor, direction } = pagination;
 
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ["dlq", cursor, direction],
     queryFn: () => getDLQ({ cursor, direction, size: PAGE_SIZE }),
     refetchInterval: 10000,
@@ -110,8 +134,15 @@ export default function DLQ() {
       {/* Table */}
       {isLoading ? (
         <SkeletonTable />
+      ) : isError && !data ? (
+        <LoadError onRetry={() => refetch()} />
       ) : (
         <>
+          {isError && (
+            <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
+              Couldn't refresh the dead letter queue; showing the last loaded entries.
+            </p>
+          )}
           <DLQTable entries={entries} />
           <CursorPagination page={data} pagination={pagination} isFetching={isFetching} />
         </>

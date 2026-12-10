@@ -9,6 +9,7 @@ vi.mock("../../api/auth", () => ({
   login: vi.fn(),
   register: vi.fn(),
   getMe: vi.fn(),
+  logoutEverywhere: vi.fn(),
   api: {
     interceptors: { request: { use: vi.fn() }, response: { use: vi.fn() } },
   },
@@ -85,6 +86,33 @@ describe("AuthContext", () => {
       expect(screen.getByTestId("user")).toHaveTextContent("none");
       expect(localStorage.getItem("token")).toBeNull();
     });
+  });
+
+  it("logout revokes the token on the server (so a copied token stops working)", async () => {
+    localStorage.setItem("token", "test-token");
+    localStorage.setItem("user", JSON.stringify({ username: "testuser" }));
+    authApi.getMe.mockResolvedValue({ username: "testuser" });
+    authApi.logoutEverywhere.mockReset().mockResolvedValue(undefined);
+
+    const user = setupUser();
+    renderWithRouter(<AuthProvider><AuthConsumer /></AuthProvider>);
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("testuser"));
+    await user.click(screen.getByText("Logout"));
+    expect(authApi.logoutEverywhere).toHaveBeenCalledTimes(1);
+  });
+
+  it("logout still signs out locally when the revoke call fails", async () => {
+    localStorage.setItem("token", "test-token");
+    localStorage.setItem("user", JSON.stringify({ username: "testuser" }));
+    authApi.getMe.mockResolvedValue({ username: "testuser" });
+    authApi.logoutEverywhere.mockReset().mockRejectedValue(new Error("offline"));
+
+    const user = setupUser();
+    renderWithRouter(<AuthProvider><AuthConsumer /></AuthProvider>);
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("testuser"));
+    await user.click(screen.getByText("Logout"));
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("none"));
+    expect(localStorage.getItem("token")).toBeNull();
   });
 
   it("login stores token and user", async () => {

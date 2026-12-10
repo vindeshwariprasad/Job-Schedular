@@ -75,7 +75,7 @@ export default function Executions() {
         <SkeletonTable />
       ) : (
         <>
-          <ExecutionTable executions={executions?.items} />
+          <ExecutionTable executions={executions?.items} showTimeline />
           <CursorPagination page={executions} pagination={pagination} isFetching={isFetching} />
         </>
       )}

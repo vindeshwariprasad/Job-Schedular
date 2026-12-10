@@ -43,20 +43,36 @@ function SkeletonTable() {
 
 export default function Dashboard() {
   const wsStatus = useExecutionWebSocket();
-  const { data: metrics, isLoading: metricsLoading } = useMetrics();
-  const { data: userStats, isLoading: statsLoading } = useUserStats();
-  const { data: executions, isLoading: execLoading } =
-    useExecutions();
+  const metricsQuery = useMetrics();
+  const statsQuery = useUserStats();
+  const execQuery = useExecutions();
+  const metrics = metricsQuery.data;
+  const userStats = statsQuery.data;
+  const executions = execQuery.data;
 
-  const isLoading = metricsLoading || execLoading || statsLoading;
+  // Each section waits only for its own data. A source that has failed shows
+  // "—" instead of a skeleton: with no data yet, every refetch of a failing
+  // query goes back to "pending", and the whole dashboard used to flash its
+  // loading skeleton every few seconds (worker metrics were unreachable in Docker).
+  const firstLoad = (q) => q.data === undefined && !q.errorUpdatedAt;
+  const failed = (q) => q.data === undefined && q.errorUpdatedAt > 0;
+  const statsLoading = firstLoad(statsQuery);
+  const metricsLoading = firstLoad(metricsQuery);
+  const execLoading = firstLoad(execQuery);
+  const statsFailed = failed(statsQuery);
+  const metricsFailed = failed(metricsQuery);
 
-  const safeStats = userStats ?? { total_executions: 0, success: 0, failed: 0, dlq: 0 };
-  const safeMetrics = metrics ?? { queueReady: 0, queueProcessing: 0, queueFailed: 0 };
+  const NA = "—";
+  const safeStats = userStats ?? { total_executions: NA, success: 0, failed: NA, dlq: NA };
+  const safeMetrics = metrics ?? (metricsFailed
+    ? { queueReady: NA, queueProcessing: NA, queueFailed: NA, readyHigh: NA, readyMedium: NA, readyLow: NA }
+    : { queueReady: 0, queueProcessing: 0, queueFailed: 0, readyHigh: 0, readyMedium: 0, readyLow: 0 });
 
-  const successRate =
-    safeStats.total_executions > 0
-      ? Math.round((safeStats.success / safeStats.total_executions) * 100)
-      : 0;
+  const successRate = statsFailed
+    ? NA
+    : safeStats.total_executions > 0
+      ? `${Math.round((safeStats.success / safeStats.total_executions) * 100)}%`
+      : "0%";
 
   return (
     <div className="space-y-10">
@@ -72,7 +88,7 @@ export default function Dashboard() {
       </div>
 
       {/* KPI ROW */}
-      {isLoading ? (
+      {statsLoading ? (
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           {[1, 2, 3, 4].map((i) => <SkeletonCard key={i} />)}
         </div>
@@ -86,7 +102,7 @@ export default function Dashboard() {
           />
           <MetricCard
             title="Success Rate"
-            value={`${successRate}%`}
+            value={successRate}
             color="text-green-600"
             hint="Your executions only"
           />
@@ -106,7 +122,12 @@ export default function Dashboard() {
       )}
 
       {/* QUEUE PRESSURE */}
-      {isLoading ? (
+      {metricsFailed && (
+        <p role="status" className="-mb-6 text-sm text-amber-700 dark:text-amber-400">
+          Worker metrics unavailable: queue figures will appear when the worker is reachable.
+        </p>
+      )}
+      {metricsLoading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="grid grid-cols-3 gap-6">
             {[1, 2, 3].map((i) => <SkeletonCard key={i} />)}
@@ -120,6 +141,9 @@ export default function Dashboard() {
               ready: safeMetrics.queueReady,
               processing: safeMetrics.queueProcessing,
               failed: safeMetrics.queueFailed ?? 0,
+              ready_high: safeMetrics.readyHigh,
+              ready_medium: safeMetrics.readyMedium,
+              ready_low: safeMetrics.readyLow,
             }}
           />
 
@@ -147,7 +171,7 @@ export default function Dashboard() {
       )}
 
       {/* RECENT EXECUTIONS */}
-      {isLoading ? (
+      {execLoading ? (
         <SkeletonTable />
       ) : (
         <div className="bg-white dark:bg-gray-900 p-6 rounded-xl shadow border border-gray-100 dark:border-gray-800">

@@ -1,8 +1,23 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import ExecutionTable from "../../components/ExecutionTable";
 import { mockExecutions } from "../test-utils";
 import { setupUser } from "../user";
+
+vi.mock("../../hooks/useEventTimeline", () => ({
+  useEventTimeline: vi.fn((executionId) => ({
+    data: {
+      execution_id: executionId,
+      events: [
+        { id: 1, event_type: "STARTED", metadata: null, created_at: null },
+        { id: 2, event_type: "RECOVERED", metadata: { reason: "heartbeat_lost" }, created_at: null },
+        { id: 3, event_type: "SUCCEEDED", metadata: null, created_at: null },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+  })),
+}));
 
 describe("ExecutionTable", () => {
   it("renders all column headers", () => {
@@ -131,6 +146,39 @@ describe("ExecutionTable", () => {
     it("shows plain string results as-is", () => {
       render(<ExecutionTable executions={[{ ...base, result: "done" }]} />);
       expect(screen.getByRole("button", { name: "done" })).toBeInTheDocument();
+    });
+  });
+
+  describe("Timeline toggle", () => {
+    const rows = mockExecutions.items;
+
+    it("is off by default (compact tables such as the dashboard)", () => {
+      render(<ExecutionTable executions={rows} />);
+      expect(screen.queryByText("Timeline")).not.toBeInTheDocument();
+    });
+
+    it("expands the event history under the row and collapses it again", async () => {
+      const user = setupUser();
+      render(<ExecutionTable executions={rows} showTimeline />);
+      const id = rows[0].execution_id;
+      const toggle = screen.getByRole("button", { name: `Show timeline for ${id}` });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+      await user.click(toggle);
+      expect(screen.getByText("Recovered (worker lost)")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: `Hide timeline for ${id}` })).toHaveAttribute("aria-expanded", "true");
+
+      await user.click(screen.getByRole("button", { name: `Hide timeline for ${id}` }));
+      expect(screen.queryByText("Recovered (worker lost)")).not.toBeInTheDocument();
+    });
+
+    it("opening another row's timeline closes the first", async () => {
+      const user = setupUser();
+      render(<ExecutionTable executions={rows} showTimeline />);
+      await user.click(screen.getByRole("button", { name: `Show timeline for ${rows[0].execution_id}` }));
+      await user.click(screen.getByRole("button", { name: `Show timeline for ${rows[1].execution_id}` }));
+      expect(screen.getAllByText("Event Timeline")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: `Show timeline for ${rows[0].execution_id}` })).toBeInTheDocument();
     });
   });
 });

@@ -165,4 +165,20 @@ describe("DLQ Page", () => {
       expect(screen.getByText("Replay")).toBeInTheDocument();
     });
   });
+
+  it("a failed request shows an error with Retry, never an 'empty DLQ'", async () => {
+    const { getDLQ } = await import("../../api/dlq");
+    getDLQ.mockReset();
+    getDLQ.mockRejectedValueOnce(new Error("Network Error")).mockResolvedValue(DEFAULT_DLQ_PAGE);
+    const user = setupUser();
+    renderDLQ();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load the dead letter queue.");
+    expect(screen.queryByText("No failed executions")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/dlq-aaaa/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });
