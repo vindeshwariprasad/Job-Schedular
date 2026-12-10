@@ -1,278 +1,323 @@
 # Job Scheduler
 
-A distributed, self-hosted job scheduling platform built with FastAPI, PostgreSQL, and Redis.
+[![CI](https://github.com/vindeshwariprasad/Job-Schedular/actions/workflows/ci.yml/badge.svg)](https://github.com/vindeshwariprasad/Job-Schedular/actions/workflows/ci.yml)
+![backend tests](https://img.shields.io/badge/backend%20tests-1375%20passed-brightgreen)
+![frontend tests](https://img.shields.io/badge/frontend%20tests-359%20passed-brightgreen)
+![coverage](https://img.shields.io/badge/coverage-90%25-brightgreen)
+![python](https://img.shields.io/badge/python-3.13-blue)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
-Supports cron-based scheduling, automatic retries with exponential backoff, dead letter queues, sliding window rate limiting, real-time WebSocket updates, and Prometheus observability — all orchestrated as independent processes via Docker Compose.
+A distributed, self-hosted job scheduler: cron schedules, HTTP/compute jobs,
+retries with backoff, a dead letter queue and a live dashboard, built with
+**FastAPI, PostgreSQL, Redis and React**. It is designed around what goes wrong
+in production: crashed workers, two schedulers at once, overload, slow
+dependencies and malicious URLs. Every one of those cases is tested against
+real Postgres and Redis and **measured** ([docs/RESULTS.md](docs/RESULTS.md)).
+
+![Dashboard](docs/images/dashboard.png)
+
+## In two minutes
+
+**The problem.** Running background jobs on a schedule sounds easy until a
+worker dies mid-job, a deploy starts a second scheduler, a retry storm blocks
+every worker, or a job's URL points at your own database. Cron on one machine
+handles none of that.
+
+**The design.** Four independent processes share PostgreSQL (the source of
+truth) and Redis (queues, locks, rate limits):
+
+- the **API** (FastAPI, async);
+- a **scheduler** (one leader plus standbys);
+- **workers** (thread pools);
+- a **React** dashboard.
+
+**Three hard problems it solves:**
+
+| Problem | Solution | Measured |
+|---|---|---|
+| A worker crashes mid-job: the job must not be lost, and a *healthy* long job must not run twice | Workers **heartbeat**; a **watchdog** recovers only jobs whose heartbeat stopped | Recovered in **40.6–43.2 s** with default settings; a 45 s job ran **exactly once** |
+| A worker presumed dead finishes late and overwrites the newer run's result | Every run carries a **lease token** (fencing); results are written only by the current lease holder | **1/1** stale result discarded |
+| Two schedulers both think they lead and double-schedule | **Atomic Lua scripts** check lock ownership on acquire, renew and release | **0** double-leader samples out of **170**, including a Redis outage and a leader crash |
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    U[Browser] -->|HTTPS| N["nginx + React UI"]
+    N -->|/api, /ws| API["API<br/>FastAPI · gunicorn"]
+    API <--> PG[("PostgreSQL<br/>source of truth")]
+    API <--> R[("Redis<br/>queues · locks · rate limits · pub/sub")]
+    subgraph Schedulers
+      S1["Scheduler<br/>LEADER"]
+      S2["Scheduler<br/>standby"]
+    end
+    S1 -->|due cron → executions| PG
+    S1 -->|enqueue · promote retries| R
+    S2 -.->|waits for leader lock| R
+    subgraph Workers
+      W1["Worker<br/>thread pool"]
+      W2["Worker<br/>thread pool"]
+    end
+    R -->|claim| W1 & W2
+    W1 & W2 -->|status · heartbeat · result| PG
+    W1 & W2 -->|HTTP jobs| X[(External APIs)]
+    S1 -->|webhooks| X
+    R -->|execution updates| API -->|WebSocket| U
 ```
-┌────────────┐      ┌───────────────────┐      ┌───────────┐
-│  React UI  │─────▶│  FastAPI API       │─────▶│ PostgreSQL│
-│  (Vite)    │ WS   │  (async SQLAlchemy │      │  (state)  │
-└────────────┘      │   + asyncpg)       │      └───────────┘
-                    └──────┬────────────┘
-                           │
-                    ┌──────▼───────┐
-                    │    Redis     │
-                    │  (queues +   │
-                    │  rate limit) │
-                    └──┬───────┬──┘
-                       │       │
-              ┌────────▼┐  ┌──▼────────┐
-              │Scheduler│  │  Worker   │
-              │(cron →  │  │(dequeue → │
-              │ enqueue)│  │ execute)  │
-              └─────────┘  └──────────┘
+
+- **API:** stateless, so scale it out with more processes or containers.
+- **Scheduler:** exactly one leader at a time (Lua-scripted Redis lock); standbys take over within the lock TTL.
+- **Workers:** stateless, so add containers to scale.
+- **Writes:** always go to the database first, then Redis. If the Redis push is lost, orphan recovery re-queues the job within about a minute.
+
+### Execution lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: scheduler creates (cron due)
+    [*] --> BLOCKED: parent jobs not finished
+    BLOCKED --> PENDING: all parents succeeded
+    PENDING --> RUNNING: worker claims (row lock, rate limit ok)
+    RUNNING --> SUCCESS: job finished (lease still valid)
+    RUNNING --> PENDING: failed, retries left (waits in delay queue)
+    RUNNING --> PENDING: RECOVERED - heartbeat stopped (watchdog)
+    RUNNING --> FAILED: retries exhausted or blocked URL
+    FAILED --> [*]: moved to dead letter queue
+    SUCCESS --> [*]
+    note right of FAILED: Replay from the DLQ creates a NEW execution
 ```
 
-| Process | Role |
-|---------|------|
-| **API** | Async REST endpoints + WebSocket. Uses `asyncpg` for non-blocking PostgreSQL access. |
-| **Scheduler** | Polls for due cron schedules, creates execution records, enqueues to Redis. Uses `FOR UPDATE SKIP LOCKED` for multi-instance safety. |
-| **Worker** | Dequeues jobs via `BRPOPLPUSH`, executes them (HTTP calls, string ops, math), retries with backoff, routes failures to DLQ. |
-| **Frontend** | React 19 SPA with TanStack Query, real-time execution updates via WebSocket. |
+### Queues
 
-## Key Features
+```mermaid
+flowchart LR
+    SCH[Scheduler] -->|LPUSH| H[ready:high] & M[ready:medium] & L[ready:low]
+    H & M & L -->|RPOPLPUSH, weighted 60/30/10| P[processing]
+    P --> WK[Worker]
+    WK -->|retry / rate-limited / circuit open| D[("delayed:* sorted sets<br/>score = due time")]
+    D -->|atomic Lua promote, Redis clock| H & M & L
+    WK -->|retries exhausted| F[failed + DLQ table]
+```
 
-- **Cron scheduling** — standard expressions, pause/resume, max-runs limit, thundering herd jitter
-- **Automatic retries** — exponential backoff (`2^attempt` seconds), per-job retry policies
-- **Dead letter queue** — failed jobs preserved with context, one-click idempotent replay
-- **Sliding window rate limiting** — Redis sorted sets, per-job configurable requests/minute
-- **Visibility timeout & orphan recovery** — detects stuck/crashed workers, re-enqueues automatically
-- **Real-time updates** — Redis pub/sub → WebSocket push to React dashboard
-- **Prometheus metrics** — execution counts, durations (p50/p95/p99), queue sizes
-- **Correlation ID middleware** — auto-generated `X-Request-ID` header on every request for distributed tracing
-- **Structured error responses** — machine-readable error codes (`JOB_NOT_FOUND`, `SCHEDULE_EXISTS`, etc.) for frontend error handling
-- **Auth security** — password complexity enforcement (uppercase, lowercase, digit, 8-128 chars), per-IP sliding window rate limiting on login/register
-- **Multi-tenant isolation** — users see only their own jobs, schedules, and executions
-- **Async API layer** — async SQLAlchemy + asyncpg for high-concurrency, non-blocking I/O
-- **Graceful shutdown** — worker drains in-flight tasks; scheduler finishes current cycle
+### Failure handling: heartbeat, watchdog and lease fencing
 
-## Tech Stack
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1
+    participant DB as PostgreSQL
+    participant WD as Watchdog (scheduler leader)
+    participant W2 as Worker 2
+    W1->>DB: RUNNING, worker_id, lease L1, heartbeat_at = now()
+    loop every 10 s
+        W1->>DB: heartbeat_at = now() (database clock)
+    end
+    Note over W1: crashes or loses its network
+    WD->>DB: heartbeat older than 30 s? (FOR UPDATE SKIP LOCKED)
+    WD->>DB: RECOVERED → PENDING, attempt+1, lease cleared
+    WD->>W2: re-queued
+    W2->>DB: RUNNING, lease L2 → SUCCESS
+    W1-->>DB: late SUCCESS with lease L1
+    DB-->>W1: lease mismatch → result discarded
+```
 
-| Layer | Technology |
-|-------|-----------|
-| **API** | Python 3.13, FastAPI, async SQLAlchemy 2 + asyncpg, Pydantic 2 |
-| **Background** | Scheduler + Worker (sync SQLAlchemy + psycopg2, ThreadPoolExecutor) |
-| **Queue** | Redis 7 — custom `BRPOPLPUSH` implementation (at-least-once delivery) |
-| **Database** | PostgreSQL 16, Alembic migrations |
-| **Frontend** | React 19, Vite 7, TanStack Query v5, TanStack Table v8, Tailwind CSS 4, Recharts |
-| **Infra** | Docker Compose (dev + prod), GitHub Actions CI, Nginx |
+## Screenshots
 
-## Quick Start
+| Execution timeline: a real watchdog recovery | Dead letter queue with replay |
+|---|---|
+| ![Timeline](docs/images/execution-timeline.png) | ![DLQ](docs/images/dlq.png) |
 
-### Docker (recommended)
+<details>
+<summary>More screenshots</summary>
 
+| | |
+|---|---|
+| ![Jobs](docs/images/jobs.png) | ![Cron preview](docs/images/job-detail-cron-preview.png) |
+| **Jobs**: priorities, dependencies | **Schedule**: live preview of the next runs |
+| ![Executions](docs/images/executions-result.png) | |
+| **Executions**: stored results, per-row timeline | |
+
+All screenshots come from a fresh stack with real job runs, captured by
+[`scripts/screenshots.py`](scripts/screenshots.py) (re-run it when the UI changes).
+</details>
+
+## Features
+
+**Scheduling and execution**
+- **Cron schedules:** 5-field validation with errors that name the field; `@daily`-style shortcuts; a live preview of upcoming runs; pause, resume and max runs; 0–5 s jitter against thundering herds.
+- **Job types:** HTTP call, string transform, safe math. Results are stored (capped at 16 KB) and shown in the UI.
+- **Priority queues** (high/medium/low, weighted so low never starves) and **job dependencies** (a job waits until its parents succeed).
+- **Idempotent job creation** with the `Idempotency-Key` header: Redis is the fast path, and a unique index in Postgres guarantees no duplicate even if Redis loses its data.
+- **Webhooks** on completion: stored deliveries with retries and backoff, a per-domain rate limit and circuit breaker, and the same SSRF guard.
+
+**Reliability**
+- **Heartbeat + watchdog** for crashed workers; **lease fencing** against stale workers.
+- **Retries with exponential backoff** (`base × 2^(attempt−1)`) in a Redis **delay queue**, so no worker thread sleeps.
+- **Dead letter queue** with idempotent replay; **circuit breaker** per target host.
+- **Leader election** with ownership-checked Lua scripts.
+- **Backpressure:** under overload, new work waits but recovery keeps running.
+- **Graceful shutdown:** in-flight jobs finish and keep heartbeating.
+- **Degrades gracefully:** with Redis down, read-only API calls keep working (writes and login fail closed); with Postgres down, workers stop claiming and back off instead of spinning.
+- **Retention:** finished executions and their events are deleted after 30 days and DLQ entries after 90, in small batches by the scheduler leader. Each job's latest run and anything still in the DLQ are kept.
+
+**Security**
+- JWT auth, bcrypt (off the event loop), 3 roles (ADMIN, USER, VIEWER), tenant isolation, an audit log.
+- **Token revocation:** Sign Out revokes all of a user's tokens (all devices), and an admin can revoke a user's tokens. This works through a per-user token version that is checked on every request and WebSocket connection.
+- Rate limits per IP (auth) and per user (API).
+- **SSRF guard:** internal addresses are refused at creation *and* at send time; connections are pinned to the checked IP (stops DNS rebinding); redirects aren't followed.
+- Equal-time login: an unknown username costs the same bcrypt check as a wrong password, so response time doesn't reveal which usernames exist.
+
+**Operations**
+- **44 Prometheus metrics** (multi-process under gunicorn), **4 alert rules**, a connection-pool budget, structured JSON logs with trace IDs.
+- Live updates over **WebSocket**; feature flags; a synthetic canary; SLO reporting.
+- Zero-downtime-friendly migrations (additive, indexes built `CONCURRENTLY`) and a one-shot `migrate` service.
+
+## Quick start
+
+**Docker (recommended):**
 ```bash
 cp .env.docker.example .env.docker
-
-# Generate a JWT secret:
-python -c "import secrets; print(secrets.token_hex(32))"
-# Paste it into .env.docker as JWT_SECRET_KEY
-
+python -c "import secrets; print(secrets.token_hex(32))"   # paste as JWT_SECRET_KEY in .env.docker
 docker compose up --build
 ```
 
-| URL | Description |
-|-----|-------------|
-| http://localhost:3000 | React dashboard |
-| http://localhost:8000/docs | Swagger UI (interactive API docs) |
-| http://localhost:8000/redoc | ReDoc (alternative API docs) |
-| http://localhost:8000/health | Health check (Postgres + Redis) |
-| http://localhost:8000/metrics | Prometheus scrape endpoint |
+| URL | What |
+|---|---|
+| http://localhost:3000 | Dashboard |
+| http://localhost:8000/docs | Interactive API docs (Swagger) |
+| http://localhost:8000/health | Health check (Postgres, Redis, plus the job pipeline's canary) |
+| http://localhost:8000/metrics | Prometheus metrics |
 
-### Local Development
+Check a running stack end to end: `make smoke` (see [scripts/smoke_test.py](scripts/smoke_test.py)).
+
+**Local development** (Python 3.13, Node 20, a local Postgres and Redis):
+```bash
+python -m venv venv && source venv/bin/activate     # Windows: venv\Scripts\activate
+pip install -r requirements.txt -c constraints.txt  # exact, pinned versions
+cp .env.example app/.env                            # set DATABASE_URL, REDIS_URL, JWT_SECRET_KEY
+make migrate                                        # PYTHONPATH=app alembic -c alembic.ini upgrade head
+make dev                                            # API on :8000
+cd app && python -m scheduler.main                  # terminal 2
+cd app && python -m worker.main                     # terminal 3
+make dev-frontend                                   # UI on :5173 (proxies /api to :8000)
+make seed                                           # optional demo data
+```
+
+## API
+
+All endpoints are under `/api/v1` and need `Authorization: Bearer <JWT>` (except register and login).
+Lists use **cursor pagination**: `?cursor=…&direction=next|prev&size=…`, returning `{items, next_cursor, prev_cursor, has_more}`.
+Errors are `{"detail": {"error_code": "...", "message": "..."}}`. The exceptions are responses produced before routing (429 rate limited, 503 rate limiter unavailable, and unhandled 500s), which are flat: `{"error_code": "...", "detail": "..."}`.
+Full interactive reference: `/docs`.
+
+| Area | Endpoints |
+|---|---|
+| Auth | `POST /auth/register` · `POST /auth/login` · `GET /auth/me` · `POST /auth/logout` (revokes all of your tokens) |
+| Jobs | `GET /jobs` · `POST /jobs` · `GET /jobs/{id}` · `DELETE /jobs/{id}` · `GET /jobs/{id}/dependents` · `GET /jobs/{id}/webhook-deliveries` |
+| Schedules | `POST`, `GET`, `DELETE /jobs/{id}/schedule` · `PATCH /jobs/{id}/schedule/pause` · `PATCH /jobs/{id}/schedule/resume` · `POST /schedules/preview` |
+| Executions | `GET /admin/dlq/executions` (incl. stored `result`) · `GET /admin/dlq/executions/{id}/events` (timeline) |
+| Dead letter queue | `GET /admin/dlq` · `POST /admin/dlq/{execution_id}/replay` · `GET /admin/dlq/user-stats` · `GET /admin/dlq/execution-history` |
+| Admin only | `GET /admin/dlq/global-stats` · `GET /admin/dlq/slo` · `GET /admin/dlq/queues` · `GET /admin/dlq/queues/details` · `PATCH /admin/users/{id}/role` · `POST /admin/users/{id}/revoke-tokens` · `GET /admin/features` · `PATCH /admin/features/{flag}` · `GET /admin/audit-log` |
+| Monitoring | `GET /worker/metrics` · `GET /health` · `GET /metrics` · WebSocket `/ws/executions?token=…` |
+
+That's **32** endpoints under `/api/v1`, plus health, metrics and the WebSocket.
+
+## Configuration
+
+The most important settings; the full reference is in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET_KEY` | — | Required connections and signing key |
+| `MAX_WORKERS` | `10` | Threads per worker process |
+| `MAX_RETRIES` / `BASE_RETRY_DELAY` | `3` / `2` s | Retry policy (the worker also honours per-job `retry_policies` rows, but no API sets them yet) |
+| `JOB_EXECUTION_TIMEOUT` | `120` s | Hard limit per run (an HTTP job's own `timeout` defaults to 30 s) |
+| `HEARTBEAT_INTERVAL` / `HEARTBEAT_TIMEOUT` / `WATCHDOG_INTERVAL` | `10` / `30` / `15` s | Crash detection (timeout must be ≥ 2 × interval) |
+| `VISIBILITY_TIMEOUT` | `30` s | Grace period before a PENDING job missing from every queue is re-queued |
+| `BACKPRESSURE_WARN_THRESHOLD` / `_CRITICAL_THRESHOLD` | `1000` / `5000` | Queue depth at which new work is held back |
+| `OUTBOUND_ALLOWED_HOSTS` | empty | Exceptions to the SSRF guard (hostnames / CIDRs) |
+| `RESULT_MAX_BYTES` | `16384` | Largest stored job result |
+| `EXECUTION_RETENTION_DAYS` / `DLQ_RETENTION_DAYS` | `30` / `90` | Delete finished executions (+ events) / DLQ entries after this many days; `0` disables |
+| `RETENTION_INTERVAL` | `3600` s | How often the scheduler leader runs retention |
+| `AUTH_RATE_LIMIT` / `AUTH_RATE_WINDOW` | `20` / `120` s | Login/register attempts per IP |
+| `API_RATE_LIMIT` / `API_RATE_WINDOW` | `100` / `60` s | API requests per user |
+| `WEB_CONCURRENCY` | `2` | API processes under gunicorn (production) |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | per service | Connection budget: API 20 + worker 17 + scheduler 4 = 41 of Postgres' 100 |
+| `CORS_ORIGINS` | `http://localhost:5173` | Allowed browser origins |
+
+Dependencies are pinned exactly (`requirements.txt` + `constraints.txt`), so CI, Docker and local development run identical versions.
+
+## Testing and CI
+
+| Level | What | Numbers |
+|---|---|---|
+| Unit + integration | `pytest`: integration tests run against **real** Postgres 16 and Redis 7 (locking, Lua scripts, migrations) | **1,375** tests, **91%** coverage |
+| Frontend | Vitest + React Testing Library | **359** tests, **85%** coverage |
+| Live scenarios | [`experiments/`](experiments/): real processes on fresh containers (worker crashes, Redis and Postgres outages, overload, SSRF, load) | **167/167** checks |
+| End to end | [`scripts/smoke_test.py`](scripts/smoke_test.py) on a fresh Docker stack, including calls through nginx | **12/12** steps |
+
+Key safety tests are **proven to catch their bug**: each was checked by putting the bug back and watching the test fail.
+CI runs **10 jobs** on every push: lint, unit tests, integration tests, migration up/down/drift check, frontend lint and build, Docker build, the Docker Compose smoke test, and Python and npm security scans.
 
 ```bash
-# Backend
-python -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example app/.env          # edit with your Postgres & Redis URLs
-
-cd app
-alembic upgrade head
-uvicorn main:app --reload          # API on :8000
-python -m scheduler.main           # terminal 2
-python -m worker.main              # terminal 3
-
-# Frontend
-cd frontend && npm install && npm run dev   # :5173
+make test               # backend unit tests
+make test-integration   # needs Postgres + Redis (see docs/TESTING.md)
+make test-frontend      # or: cd frontend && npm run test:coverage
+make lint && make security
+python experiments/run_all.py   # all live scenarios (~15 min, needs Docker)
 ```
 
-## API Reference
+## Results
 
-All endpoints under `/api/v1`. Authenticated endpoints require `Authorization: Bearer <JWT>`.
+Highlights from [docs/RESULTS.md](docs/RESULTS.md) (laptop + Docker Desktop, every number reproducible):
 
-### Authentication
+- **Latency:** 50 users → **p95 43 ms**, 0 errors in 1,834 requests. A bug found by this test (bcrypt blocking the event loop) had pushed p95 to 970 ms; fixed.
+- **Capacity:** **~200 req/s** with 0 errors on 2 API processes, the saturation point on this machine.
+- **Deep pagination:** a page 50,000 rows deep reads **21 rows** (keyset) instead of **49,980** (OFFSET).
+- **SSRF:** **24/24** internal URLs rejected at the API and **4/4** at send time; the internal service was reached **0** times.
+- **Access control:** **36/36** unauthorized attempts refused, **0** server errors.
+- **8 real bugs** found by this verification work, each fixed with a regression test ([list](docs/RESULTS.md#5-bugs-found-by-this-verification-work)).
 
-| Method | Endpoint | Auth | Description |
-|--------|----------|------|-------------|
-| POST | `/auth/register` | - | Create account, returns JWT |
-| POST | `/auth/login` | - | Authenticate, returns JWT |
-| GET | `/auth/me` | JWT | Current user profile |
-
-### Jobs
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/jobs` | List jobs (paginated: `?page=1&size=20`) |
-| POST | `/jobs` | Create job (api_call, string_manipulation, or math) |
-| GET | `/jobs/{id}` | Get job details |
-| DELETE | `/jobs/{id}` | Delete job (cascades to schedules, executions, DLQ) |
-
-### Schedules
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/jobs/{id}/schedule` | Attach cron schedule |
-| GET | `/jobs/{id}/schedule` | Get schedule details |
-| PATCH | `/jobs/{id}/schedule/pause` | Pause schedule |
-| PATCH | `/jobs/{id}/schedule/resume` | Resume schedule |
-| DELETE | `/jobs/{id}/schedule` | Remove schedule |
-
-### Dead Letter Queue & Stats
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/admin/dlq/` | List DLQ entries (paginated) |
-| POST | `/admin/dlq/{execution_id}/replay` | Replay failed execution (idempotent) |
-| GET | `/admin/dlq/user-stats` | Current user's execution stats |
-| GET | `/admin/dlq/global-stats` | Platform-wide execution stats |
-| GET | `/admin/dlq/execution-history` | Daily success/failure breakdown |
-| GET | `/admin/dlq/executions` | Execution list (filterable: `?status=FAILED`) |
-| GET | `/admin/dlq/queues` | Redis queue sizes |
-
-### Monitoring
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/health` | Postgres + Redis health check |
-| GET | `/metrics` | Prometheus metrics |
-| WS | `/ws/executions?token=JWT` | Real-time execution updates |
-
-## Project Structure
+## Project structure
 
 ```
-├── app/
-│   ├── main.py                 # FastAPI entry point (async)
-│   ├── auth.py                 # JWT auth (async get_current_user)
-│   ├── config.py               # Environment-driven configuration
-│   ├── api/                    # Async route handlers
-│   │   ├── auth.py             #   Registration, login, rate limiting
-│   │   ├── jobs.py             #   CRUD + cascade delete
-│   │   ├── schedules.py        #   Cron management
-│   │   ├── admin_dlq.py        #   DLQ, stats, queue inspection
-│   │   └── metrics.py          #   Worker metrics proxy
-│   ├── db/
-│   │   ├── session.py          #   Dual-engine: async (API) + sync (worker)
-│   │   ├── base.py             #   SQLAlchemy DeclarativeBase
-│   │   ├── models/             #   ORM models
-│   │   └── migrations/         #   Alembic versions
-│   ├── schemas/                # Pydantic request/response models
-│   ├── services/               # Business logic (async DLQ replay)
-│   ├── scheduler/              # Cron scheduler process (sync)
-│   │   ├── runner.py           #   Adaptive polling loop
-│   │   └── scheduler.py        #   Due detection + orphan recovery
-│   ├── worker/                 # Queue worker process (sync)
-│   │   ├── worker.py           #   ThreadPoolExecutor loop
-│   │   └── executor.py         #   Job type dispatchers
-│   ├── queues/                 # Redis client + sliding window rate limiter
-│   ├── websocket/              # Connection manager + Redis pub/sub listener
-│   ├── metrics/                # Prometheus counters, gauges, histograms
-│   └── tests/                  # 18 test files (unit, integration, scheduler, worker)
-├── frontend/                   # React 19 SPA
-├── loadtest/
-│   └── locustfile.py           # Locust load test (50 users, 62 RPS)
-├── docker-compose.yml          # Development
-├── docker-compose.prod.yml     # Production (resource limits, restart policies)
-├── Dockerfile                  # Python 3.13-slim, multi-service
-├── .github/workflows/ci.yml   # Lint, test, build, Docker
-├── DESIGN.md                   # System design & trade-off decisions
-├── requirements.txt
-├── .env.example                # Local dev template
-├── .coveragerc                 # Coverage configuration (pytest-cov)
-├── pytest.ini                  # Test runner config (coverage enabled)
-├── .env.docker.example         # Docker template
-└── .env.prod.example           # Production template
+app/                  FastAPI app, scheduler, worker (one codebase, three entry points)
+├── api/              HTTP endpoints
+├── scheduler/        leader loop, cron scheduling, watchdog, orphan recovery
+├── worker/           worker loop, heartbeat, job executors, circuit breaker
+├── queues/           Redis client, delay queue (Lua), rate limiter
+├── services/         execution lifecycle, DLQ, dependencies, webhooks, idempotency, audit
+├── utils/            cron validation, cursor pagination, SSRF guard, results
+├── db/               models, migrations (Alembic), instrumented connection pools
+├── metrics/          Prometheus metrics, SLOs
+└── tests/            unit + integration tests
+frontend/             React 19 + Vite + TanStack Query/Table + Tailwind (served by nginx)
+experiments/          reproducible live scenarios behind docs/RESULTS.md
+scripts/              smoke test, screenshot capture
+loadtest/             Locust load test
+monitoring/           Prometheus alert rules
+docs/                 results, design decisions, failures, scaling, operations, testing
 ```
 
-## Testing
+## Documentation
 
-```bash
-cd app && pytest -v              # 319 tests, 92% line coverage
-cd frontend && npm test          # 219 tests (Vitest + React Testing Library)
-```
+| Document | Read it for |
+|---|---|
+| [DESIGN.md](DESIGN.md) | Architecture overview, data model, request and job flow |
+| [docs/RESULTS.md](docs/RESULTS.md) | Every measured number, with evidence and how to reproduce it |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Why each technology and design choice, and when I'd change it |
+| [docs/FAILURES.md](docs/FAILURES.md) | What happens when each component fails (incl. FMEA table) |
+| [docs/SCALING.md](docs/SCALING.md) | How it scales from 50K to 1M+ jobs/day, what breaks first, cost |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deploying, migrations, alerts and what to do, full configuration |
+| [docs/TESTING.md](docs/TESTING.md) | Test strategy, how to run each level |
 
-Tests run against in-memory SQLite (sync for scheduler/worker, async via aiosqlite for API) and a dict-backed FakeRedis — no external services required. Coverage is reported automatically via `pytest-cov`.
+## Known limitations
 
-| Category | Tests | Coverage |
-|----------|-------|----------|
-| **Unit** | Auth, models, schemas, logging, rate limiter, config, executor | Password complexity, validation rules, structured error codes |
-| **Integration** | Full lifecycle: register → create job → schedule → execute → DLQ | Auth rate limiting, correlation IDs |
-| **Scheduler** | Due detection, orphan recovery, max_runs, adaptive backoff | Adaptive polling, jitter |
-| **Worker** | Execution, retries, DLQ routing, rate limiting, timeout | ThreadPoolExecutor, graceful shutdown |
-| **DLQ** | Replay with idempotency guard | Double-replay prevention |
-| **WebSocket** | Connection management, broadcast | Token validation, pub/sub |
-| **Metrics** | Prometheus counter/gauge/histogram | Registry isolation |
-| **Frontend** | 219 tests across dashboard, jobs, schedules, DLQ, auth | Component rendering, API integration |
-
-## Load Testing
-
-```bash
-pip install locust
-locust -f loadtest/locustfile.py --headless -u 50 -r 10 --run-time 60s --host http://localhost:8000
-```
-
-Results with 50 concurrent users on a single API process:
-
-| Metric | Value |
-|--------|-------|
-| Throughput | **62 requests/sec** |
-| p50 latency | 14ms |
-| p95 latency | 50ms |
-| p99 latency | 100ms |
-| Error rate | **0%** |
-
-See [DESIGN.md](DESIGN.md#load-testing--performance) for full per-endpoint breakdown and bottleneck analysis.
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `DATABASE_URL` | Yes | — | PostgreSQL URL (`postgresql+asyncpg://...`) |
-| `REDIS_URL` | Yes | `redis://localhost:6379/1` | Redis connection string |
-| `JWT_SECRET_KEY` | Yes | — | Secret for signing JWT tokens |
-| `MAX_RETRIES` | No | `3` | Default max retry attempts per job |
-| `VISIBILITY_TIMEOUT` | No | `30` | Seconds before stuck execution recovery |
-| `WORKER_POLL_TIMEOUT` | No | `5` | Worker Redis poll interval (s) |
-| `RATE_LIMIT_WINDOW` | No | `60` | Sliding window duration (s) |
-| `BASE_RETRY_DELAY` | No | `2` | Initial retry backoff delay (s) |
-| `JOB_EXECUTION_TIMEOUT` | No | `120` | Hard timeout per job execution (s) |
-| `MAX_WORKERS` | No | `10` | Concurrent worker threads (ThreadPoolExecutor) |
-| `AUTH_RATE_LIMIT` | No | `10` | Max auth attempts per IP per window |
-| `AUTH_RATE_WINDOW` | No | `60` | Auth rate limit window duration (s) |
-| `CORS_ORIGINS` | No | `http://localhost:5173` | Comma-separated allowed origins |
-
-## Design Decisions
-
-See [DESIGN.md](DESIGN.md) for detailed documentation on:
-
-- Why Redis queues over Celery/RabbitMQ
-- Why PostgreSQL over MongoDB
-- Dual async/sync SQLAlchemy engine strategy
-- Three-layer defence against double-scheduling (visibility timeout + row locking + status guard)
-- Sliding window rate limiter implementation
-- Two-phase commit (DB first, Redis second)
-- Failure modes and recovery strategies
-- Execution state machine with guard conditions
-- SOLID principles applied across the codebase
-- High-Level Design (HLD) — system context, component interactions, NFRs
-- Low-Level Design (LLD) — worker thread pool, adaptive polling, rate limiter internals, WebSocket lifecycle
-- Security architecture — auth flow, 9-layer defense, structured error format
-- 30 trade-off decisions with rationale and alternatives considered
-- Known limitations and migration paths
+- **Single-node Redis and Postgres.** No Sentinel or replica yet; Redis is a single point of failure for queueing. Scaling paths are in [SCALING.md](docs/SCALING.md).
+- **At-least-once delivery.** A job can run more than once, for example when a worker dies right after calling an external API. HTTP job targets should be idempotent. Exactly-once is not possible across an external call.
+- **Pickup latency up to 5 s after idle periods.** Workers poll with backoff rather than blocking on one queue, which would starve the other priorities (a deliberate trade-off).
+- **One-minute cron resolution.** Standard 5-field cron; no seconds.
+- **Measured on a laptop.** The numbers above describe one machine, not production traffic.
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
