@@ -20,11 +20,12 @@ from logging_config import get_logger
 from queues.rate_limiter import is_rate_limited
 from services.event_service import emit_event_sync
 from sqlalchemy.orm import Session
+from utils.outbound import BlockedDestinationError, safe_request
+from utils.results import serialize_result
 from worker.circuit_breaker import CircuitBreaker, CircuitOpenError
 
 logger = get_logger("webhook_service")
 
-MAX_PAYLOAD_SIZE = 50 * 1024  # 50 KB
 
 # Backoff schedule: attempt -> delay in seconds
 _BACKOFF_DELAYS = {1: 0, 2: 60, 3: 120, 4: 240, 5: 480}
@@ -57,7 +58,7 @@ def create_webhook_delivery(
             "attempt": execution.attempt,
             "finished_at": execution.finished_at.isoformat() if execution.finished_at else None,
             "error": execution.error,
-            "result": _truncate_result(result_data),
+            "result": serialize_result(result_data),
         })
 
         delivery = WebhookDelivery(
@@ -160,15 +161,16 @@ def _process_single_delivery(
     # HTTP POST
     delivery.attempt += 1
     try:
-        with httpx.Client(timeout=WEBHOOK_TIMEOUT) as client:
-            response = client.post(
-                delivery.webhook_url,
-                content=delivery.payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "JobScheduler-Webhook/1.0",
-                },
-            )
+        response = safe_request(
+            "POST", delivery.webhook_url,
+            source="webhook",
+            timeout=WEBHOOK_TIMEOUT,
+            content=delivery.payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "JobScheduler-Webhook/1.0",
+            },
+        )
         delivery.http_status_code = response.status_code
 
         if response.status_code < 400:
@@ -208,6 +210,18 @@ def _process_single_delivery(
         )
         db.commit()
         logger.warning("Webhook failed (non-retryable): id=%d, status=%d", delivery.id, response.status_code)
+
+    except BlockedDestinationError as e:
+        # Private/internal destination: permanent, never retried.
+        delivery.status = WebhookStatus.FAILED
+        delivery.last_error = "blocked_destination"
+        emit_event_sync(
+            db, delivery.execution_id, "WEBHOOK_FAILED",
+            {"delivery_id": delivery.id, "reason": "blocked_destination", "detail": e.reason},
+            redis,
+        )
+        db.commit()
+        logger.warning("Webhook delivery %d blocked: destination not allowed (%s)", delivery.id, e.reason)
 
     except (httpx.ConnectError, httpx.TimeoutException, OSError) as e:
         _schedule_retry_or_fail(db, redis, delivery, now, str(e))
@@ -264,13 +278,3 @@ def cleanup_old_deliveries(db: Session, retention_days: int = 30) -> int:
     )
     db.commit()
     return count
-
-
-def _truncate_result(result_data: dict | None) -> dict | str | None:
-    """Truncate result data to stay within MAX_PAYLOAD_SIZE."""
-    if result_data is None:
-        return None
-    serialized = json.dumps(result_data)
-    if len(serialized) <= MAX_PAYLOAD_SIZE:
-        return result_data
-    return serialized[:MAX_PAYLOAD_SIZE] + "...(truncated)"

@@ -8,12 +8,50 @@ from db.models.user import User
 from db.session import get_db
 from errors import ErrorCode, api_error
 from fastapi import APIRouter, Depends, Request
-from schemas.schedule import ScheduleCreate, ScheduleResponse
+from schemas.schedule import (
+    ScheduleCreate,
+    SchedulePreviewRequest,
+    SchedulePreviewResponse,
+    ScheduleResponse,
+)
 from services.audit_service import record_audit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.cron import CronSchedule, CronValidationError, validate_cron
 
 router = APIRouter(prefix="/jobs", tags=["schedules"])
+# Endpoints not tied to a specific job live under /schedules
+preview_router = APIRouter(prefix="/schedules", tags=["schedules"])
+
+
+def _validate_or_400(expression: str, count: int = 1) -> CronSchedule:
+    """Validate a cron expression, mapping problems to a detailed INVALID_CRON error."""
+    try:
+        return validate_cron(expression, count=count)
+    except CronValidationError as e:
+        raise api_error(
+            ErrorCode.INVALID_CRON,
+            status_code=400,
+            message=e.message,
+            extra=e.details(),
+        ) from None
+
+
+@preview_router.post(
+    "/preview",
+    response_model=SchedulePreviewResponse,
+    summary="Preview a cron schedule",
+    description=(
+        "Validate a cron expression and return its next run times (UTC) without saving anything. "
+        "Invalid expressions return 400 INVALID_CRON with the field, position and value at fault."
+    ),
+)
+async def preview_schedule(
+    payload: SchedulePreviewRequest,
+    current_user: User = Depends(get_current_user),
+):
+    cron = _validate_or_400(payload.cron_expression, count=payload.count)
+    return SchedulePreviewResponse(cron_expression=cron.expression, next_runs=cron.next_runs)
 
 
 async def _get_user_job(job_id: int, db: AsyncSession, current_user: User) -> Job:
@@ -46,17 +84,12 @@ async def create_schedule(
     if result.scalar_one_or_none():
         raise api_error(ErrorCode.SCHEDULE_EXISTS, status_code=409)
 
-    # Validate cron
-    now = datetime.now(UTC)
-    try:
-        cron = croniter(payload.cron_expression, now)
-        next_run_at = cron.get_next(datetime)
-    except Exception:
-        raise api_error(ErrorCode.INVALID_CRON, status_code=400) from None
+    cron = _validate_or_400(payload.cron_expression)
+    next_run_at = cron.next_runs[0]
 
     schedule = Schedule(
         job_id=job_id,
-        cron_expression=payload.cron_expression,
+        cron_expression=cron.expression,
         next_run_at=next_run_at,
         status=ScheduleStatus.ACTIVE,
         max_runs=payload.max_runs,
@@ -70,7 +103,7 @@ async def create_schedule(
         action="CREATE_SCHEDULE",
         resource_type="schedule",
         resource_id=str(job_id),
-        detail=f"Created schedule for job {job_id} (cron='{payload.cron_expression}')",
+        detail=f"Created schedule for job {job_id} (cron='{cron.expression}')",
         ip_address=request.client.host if request.client else None,
     )
     await db.commit()

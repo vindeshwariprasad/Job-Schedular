@@ -42,6 +42,41 @@ function StatusBadge({ status }) {
   );
 }
 
+const PREVIEW_CHARS = 40;
+
+// Results can be third-party API responses: always rendered as text (React
+// escapes it), never as HTML.
+function ResultCell({ value }) {
+  const [open, setOpen] = React.useState(false);
+  if (value === null || value === undefined) {
+    return <span className="text-gray-400">&mdash;</span>;
+  }
+  const compact = typeof value === "string" ? value : JSON.stringify(value);
+  const full = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  const preview = compact.length > PREVIEW_CHARS ? `${compact.slice(0, PREVIEW_CHARS)}…` : compact;
+  return (
+    <div className="max-w-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        title={open ? "Hide full result" : "Show full result"}
+        className="font-mono text-xs text-left text-gray-700 dark:text-gray-300 hover:underline break-all"
+      >
+        {preview}
+      </button>
+      {open && (
+        <pre
+          data-testid="execution-result"
+          className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-gray-50 dark:bg-gray-800 p-2 text-xs"
+        >
+          {full}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 export default function ExecutionTable({ executions }) {
   const columns = React.useMemo(
     () => [
@@ -83,6 +118,11 @@ export default function ExecutionTable({ executions }) {
       {
         header: "Attempt",
         accessorKey: "attempt",
+      },
+      {
+        header: "Result",
+        accessorKey: "result",
+        cell: ({ getValue }) => <ResultCell value={getValue()} />,
       },
       {
         header: "Started At",

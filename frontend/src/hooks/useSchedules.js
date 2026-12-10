@@ -6,7 +6,9 @@ import {
   pauseSchedule,
   resumeSchedule,
   deleteSchedule,
+  previewSchedule,
 } from "../api/schedules";
+import { getApiErrorMessage } from "../utils/apiError";
 
 export const useSchedule = (jobId) =>
   useQuery({
@@ -14,6 +16,23 @@ export const useSchedule = (jobId) =>
     queryFn: () => getSchedule(jobId),
     enabled: !!jobId,
     retry: false,
+  });
+
+/**
+ * Validate a cron expression on the server and fetch its next run times.
+ *
+ * The expression is part of the query key, so a slow response for an older
+ * expression can never overwrite the result for the current one, and React
+ * Query aborts the superseded request via `signal`. Pass an already-debounced
+ * value to avoid a request per keystroke.
+ */
+export const useSchedulePreview = (cronExpression, count = 5) =>
+  useQuery({
+    queryKey: ["schedule-preview", cronExpression, count],
+    queryFn: ({ signal }) => previewSchedule(cronExpression, count, signal),
+    enabled: !!cronExpression,
+    retry: false,
+    staleTime: 30_000,
   });
 
 export const useCreateSchedule = () => {
@@ -26,7 +45,7 @@ export const useCreateSchedule = () => {
       queryClient.invalidateQueries({ queryKey: ["schedule", variables.jobId] });
     },
     onError: (err) => {
-      toast.error(err.response?.data?.detail || "Failed to create schedule");
+      toast.error(getApiErrorMessage(err, "Failed to create schedule"));
     },
   });
 };
@@ -40,7 +59,7 @@ export const usePauseSchedule = () => {
       queryClient.invalidateQueries({ queryKey: ["schedule", jobId] });
     },
     onError: (err) => {
-      toast.error(err.response?.data?.detail || "Failed to pause schedule");
+      toast.error(getApiErrorMessage(err, "Failed to pause schedule"));
     },
   });
 };
@@ -54,7 +73,7 @@ export const useResumeSchedule = () => {
       queryClient.invalidateQueries({ queryKey: ["schedule", jobId] });
     },
     onError: (err) => {
-      toast.error(err.response?.data?.detail || "Failed to resume schedule");
+      toast.error(getApiErrorMessage(err, "Failed to resume schedule"));
     },
   });
 };
@@ -68,7 +87,7 @@ export const useDeleteSchedule = () => {
       queryClient.setQueryData(["schedule", jobId], null);
     },
     onError: (err) => {
-      toast.error(err.response?.data?.detail || "Failed to delete schedule");
+      toast.error(getApiErrorMessage(err, "Failed to delete schedule"));
     },
   });
 };

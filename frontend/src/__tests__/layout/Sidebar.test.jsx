@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { ThemeProvider } from "../../context/ThemeContext";
 import { AuthProvider } from "../../context/AuthContext";
@@ -68,7 +68,7 @@ describe("Sidebar", () => {
   });
 
   it("toggles theme on click", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     await renderSidebar();
 
     await user.click(screen.getByText("Dark Mode"));

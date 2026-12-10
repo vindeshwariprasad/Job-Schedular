@@ -8,6 +8,8 @@ from db.models.dead_letter import DeadLetterJob
 from db.models.execution import Execution, ExecutionStatus
 from worker.worker import handle_failure, process_execution
 
+from tests.conftest import make_delayed_due
+
 
 class TestHandleFailure:
     """Tests for the retry / DLQ decision logic."""
@@ -34,6 +36,10 @@ class TestHandleFailure:
         assert execution.attempt == 2
         assert execution.status == ExecutionStatus.PENDING
         assert execution.error == "boom"
+        # Waits in the delayed set first (no thread blocked sleeping), then becomes ready.
+        assert fake_redis.llen("queue:ready:medium") == 0
+        assert fake_redis.zcard("queue:delayed:medium") == 1
+        make_delayed_due(fake_redis)
         assert fake_redis.llen("queue:ready:medium") == 1
 
     def test_moves_to_dlq_after_max_retries(self, db, sample_job, fake_redis):
@@ -59,6 +65,7 @@ class TestHandleFailure:
         """Retried execution should land back in the ready queue with correct payload."""
         execution = self._make_execution(db, sample_job.id, attempt=1)
         handle_failure(db, fake_redis, execution, sample_job, RuntimeError("temp"), max_retries=3, base_delay=0)
+        make_delayed_due(fake_redis)
 
         items = fake_redis.lrange("queue:ready:medium", 0, -1)
         assert len(items) == 1

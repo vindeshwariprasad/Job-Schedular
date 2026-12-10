@@ -1,10 +1,17 @@
 import axios from "axios";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1";
+// Same-origin by default: the browser calls /api/v1 on whatever host served
+// the page. In Docker, nginx proxies /api/ to the API container; in
+// development, the Vite dev server proxies it (see vite.config.js). A
+// hard-coded http://localhost:8000 only worked when the API happened to be
+// published on the user's own machine, so the production stack (API not
+// published) could not reach it. Set VITE_API_URL at build time only when
+// the API lives on a different origin.
+export const API_BASE_URL = import.meta.env.VITE_API_URL || "/api/v1";
 
 // Shared axios instance that attaches the JWT token to every request
 export const api = axios.create({
-  baseURL: API,
+  baseURL: API_BASE_URL,
 });
 
 api.interceptors.request.use((config) => {

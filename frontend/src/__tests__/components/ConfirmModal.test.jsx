@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import ConfirmModal from "../../components/ConfirmModal";
 
 describe("ConfirmModal", () => {
@@ -38,7 +38,7 @@ describe("ConfirmModal", () => {
   });
 
   it("calls onConfirm when confirm button clicked", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     render(<ConfirmModal {...defaultProps} />);
 
     await user.click(screen.getByText("Confirm"));
@@ -47,7 +47,7 @@ describe("ConfirmModal", () => {
   });
 
   it("calls onCancel when cancel button clicked", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     render(<ConfirmModal {...defaultProps} />);
 
     await user.click(screen.getByText("Cancel"));
@@ -56,7 +56,7 @@ describe("ConfirmModal", () => {
   });
 
   it("calls onCancel when backdrop clicked", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const { container } = render(<ConfirmModal {...defaultProps} />);
     const backdrop = container.querySelector(".bg-gray-900\\/60");
 

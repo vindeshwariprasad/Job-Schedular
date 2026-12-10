@@ -33,5 +33,6 @@ class WebhookDelivery(Base):
 
     __table_args__ = (
         Index("ix_webhook_deliveries_pending", "status", "next_attempt_at"),
-        Index("ix_webhook_deliveries_job_id", "job_id"),
+        # Cursor pagination per job; also serves lookups by job_id alone
+        Index("ix_webhook_deliveries_job_id_id", "job_id", "id"),
     )

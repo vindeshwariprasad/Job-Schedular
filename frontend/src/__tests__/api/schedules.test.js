@@ -63,6 +63,34 @@ describe("Schedules API", () => {
     expect(result.status).toBe("active");
   });
 
+  it("previewSchedule calls POST /schedules/preview with count and abort signal", async () => {
+    const { previewSchedule } = await import("../../api/schedules");
+    api.post.mockResolvedValue({ data: { cron_expression: "0 * * * *", next_runs: [] } });
+    const controller = new AbortController();
+
+    const result = await previewSchedule("@hourly", 3, controller.signal);
+
+    expect(api.post).toHaveBeenCalledWith(
+      "/schedules/preview",
+      { cron_expression: "@hourly", count: 3 },
+      { signal: controller.signal },
+    );
+    expect(result.cron_expression).toBe("0 * * * *");
+  });
+
+  it("previewSchedule defaults to 5 runs", async () => {
+    const { previewSchedule } = await import("../../api/schedules");
+    api.post.mockResolvedValue({ data: { next_runs: [] } });
+
+    await previewSchedule("* * * * *");
+
+    expect(api.post).toHaveBeenCalledWith(
+      "/schedules/preview",
+      { cron_expression: "* * * * *", count: 5 },
+      { signal: undefined },
+    );
+  });
+
   it("deleteSchedule calls DELETE /jobs/:id/schedule", async () => {
     api.delete.mockResolvedValue({ data: { ok: true } });
 

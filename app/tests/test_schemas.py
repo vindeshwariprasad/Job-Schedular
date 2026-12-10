@@ -1,5 +1,6 @@
 """Comprehensive tests for Pydantic schema validation: auth, job, schedule schemas."""
 
+import time
 from datetime import UTC
 
 import pytest
@@ -264,6 +265,26 @@ class TestJobCreateSchema:
     def test_math_decimals(self):
         job = JobCreate(name="Math Job", task_type="math", payload={"expression": "3.14 * 2"})
         assert job is not None
+
+    def test_math_power_tower_rejected_without_computing(self):
+        start = time.perf_counter()
+        with pytest.raises(ValidationError, match="too large"):
+            JobCreate(name="Math Job", task_type="math", payload={"expression": "9**9**9**9"})
+        # Generous bound: guards against computing the tower (never finishes),
+        # not a benchmark, so it must not flake on a busy CI runner.
+        assert time.perf_counter() - start < 2
+
+    def test_math_large_but_allowed_power(self):
+        job = JobCreate(name="Math Job", task_type="math", payload={"expression": "2**100"})
+        assert job is not None
+
+    def test_math_division_by_zero_rejected(self):
+        with pytest.raises(ValidationError, match="Division by zero"):
+            JobCreate(name="Math Job", task_type="math", payload={"expression": "1/0"})
+
+    def test_math_too_long_rejected(self):
+        with pytest.raises(ValidationError, match="maximum length"):
+            JobCreate(name="Math Job", task_type="math", payload={"expression": "1+" * 300 + "1"})
 
     # --- Invalid task type ---
 

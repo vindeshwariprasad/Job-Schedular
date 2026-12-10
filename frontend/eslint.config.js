@@ -27,6 +27,13 @@ export default defineConfig([
     },
   },
   {
+    // Build/tool config files run in Node, not the browser.
+    files: ['*.config.js'],
+    languageOptions: {
+      globals: globals.node,
+    },
+  },
+  {
     files: ['src/__tests__/**/*.{js,jsx}'],
     languageOptions: {
       globals: {

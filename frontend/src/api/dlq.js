@@ -1,7 +1,10 @@
 import { api } from "./auth";
+import { cursorParams } from "./pagination";
 
-export const getDLQ = (page = 1, size = 20) =>
-  api.get("/admin/dlq", { params: { page, size } }).then(res => res.data);
+// Cursor-paginated: pass next_cursor / prev_cursor from the previous response.
+// The total DLQ count comes from /admin/dlq/user-stats (see useUserStats).
+export const getDLQ = (page = {}) =>
+  api.get("/admin/dlq", { params: cursorParams(page) }).then(res => res.data);
 
 export const replayDLQ = (executionId) =>
   api.post(`/admin/dlq/${executionId}/replay`)

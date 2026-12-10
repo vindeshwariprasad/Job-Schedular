@@ -8,6 +8,7 @@ from scheduler.runner import (
     INSTANCE_ID,
     LEADER_KEY,
     LEADER_TTL,
+    STANDBY_RETRY_INTERVAL,
     _release_lock,
     _renew_lock,
     _try_acquire_lock,
@@ -43,9 +44,20 @@ class TestTryAcquireLock:
     def test_handles_redis_error(self):
         """Should propagate Redis errors (caller handles them)."""
         broken_redis = MagicMock()
-        broken_redis.set.side_effect = ConnectionError("Redis down")
+        broken_redis.register_script.return_value.side_effect = ConnectionError("Redis down")
         with pytest.raises(ConnectionError, match="Redis down"):
             _try_acquire_lock(broken_redis)
+
+    def test_reacquires_own_lock_immediately(self, fake_redis):
+        """After stepping down during a Redis outage, our own lock may still be
+        there; we resume at once instead of waiting out the 30s TTL."""
+        fake_redis.set(LEADER_KEY, INSTANCE_ID, ex=5)
+        assert _try_acquire_lock(fake_redis) is True
+        assert fake_redis._expiry.get(LEADER_KEY) == LEADER_TTL  # refreshed
+
+    def test_instance_id_is_unique_per_process_start(self):
+        host, pid, suffix = INSTANCE_ID.rsplit(":", 2)
+        assert host and pid.isdigit() and len(suffix) == 8
 
 
 class TestRenewLock:
@@ -53,20 +65,23 @@ class TestRenewLock:
 
     def test_renews_when_leader(self, fake_redis):
         """Should renew lock when this instance is the leader."""
-        fake_redis.set(LEADER_KEY, INSTANCE_ID, ex=LEADER_TTL)
+        fake_redis.set(LEADER_KEY, INSTANCE_ID, ex=5)
         assert _renew_lock(fake_redis) is True
         assert fake_redis.get(LEADER_KEY) == INSTANCE_ID
+        assert fake_redis._expiry.get(LEADER_KEY) == LEADER_TTL
 
     def test_fails_when_lock_expired(self, fake_redis):
         """Should fail when lock doesn't exist (expired)."""
         assert _renew_lock(fake_redis) is False
+        assert fake_redis.get(LEADER_KEY) is None  # does not recreate it
 
-    def test_renews_even_if_value_differs(self, fake_redis):
-        """SET XX checks existence only, not ownership. This is by design."""
-        fake_redis.set(LEADER_KEY, "other-host:999", ex=LEADER_TTL)
-        result = _renew_lock(fake_redis)
-        # SET XX succeeds because key exists (overwrites value)
-        assert result is True
+    def test_does_not_steal_another_instances_lock(self, fake_redis):
+        """Regression: SET XX only checked that *a* lock existed. If ours had
+        expired and another scheduler took over, renewing overwrote its lock
+        and both instances believed they were leader."""
+        fake_redis.set(LEADER_KEY, "other-host:999:abcd1234", ex=LEADER_TTL)
+        assert _renew_lock(fake_redis) is False
+        assert fake_redis.get(LEADER_KEY) == "other-host:999:abcd1234"
 
 
 class TestReleaseLock:
@@ -233,3 +248,228 @@ class TestStartSchedulerLeaderElection:
         set_calls = [c[0][0] for c in mock_gauge.set.call_args_list]
         assert 1 in set_calls
         assert set_calls[-1] == 0
+
+
+@pytest.mark.integration
+class TestLeaderLockRealRedis:
+    """The real Lua scripts against Redis: ownership is checked atomically."""
+
+    def _as(self, monkeypatch, instance_id):
+        monkeypatch.setattr(runner_module, "INSTANCE_ID", instance_id)
+
+    def test_ownership_rules(self, real_redis, monkeypatch):
+        self._as(monkeypatch, "A")
+        assert _try_acquire_lock(real_redis) is True
+        self._as(monkeypatch, "B")
+        assert _try_acquire_lock(real_redis) is False
+        assert _renew_lock(real_redis) is False          # B can't renew A's lock...
+        _release_lock(real_redis)                         # ...or delete it
+        assert real_redis.get(LEADER_KEY) == "A"
+        self._as(monkeypatch, "A")
+        assert _renew_lock(real_redis) is True
+        assert 0 < real_redis.ttl(LEADER_KEY) <= LEADER_TTL
+        _release_lock(real_redis)
+        assert real_redis.get(LEADER_KEY) is None
+
+    def test_expired_leader_cannot_steal_back_by_renewing(self, real_redis, monkeypatch):
+        """A's lock expires (e.g. a long GC pause), B takes over; A's next
+        renew must fail - with SET XX it overwrote B's lock (two leaders)."""
+        import time
+
+        monkeypatch.setattr(runner_module, "LEADER_TTL", 1)
+        self._as(monkeypatch, "A")
+        assert _try_acquire_lock(real_redis) is True
+        time.sleep(1.3)  # A's lock expires
+        self._as(monkeypatch, "B")
+        assert _try_acquire_lock(real_redis) is True
+        self._as(monkeypatch, "A")
+        assert _renew_lock(real_redis) is False
+        assert real_redis.get(LEADER_KEY) == "B"
+
+    def test_resumes_own_lock_after_outage(self, real_redis, monkeypatch):
+        self._as(monkeypatch, "A")
+        assert _try_acquire_lock(real_redis) is True
+        # Stepped down (couldn't renew during a Redis blip), lock still there:
+        assert _try_acquire_lock(real_redis) is True
+        assert real_redis.ttl(LEADER_KEY) > LEADER_TTL - 2
+
+    def test_exactly_one_winner_among_concurrent_contenders(self, real_redis):
+        import threading
+
+        from scheduler.runner import _LOCK_ACQUIRE_LUA
+
+        winners, barrier = [], threading.Barrier(10)
+
+        def contend(name):
+            barrier.wait()
+            script = real_redis.register_script(_LOCK_ACQUIRE_LUA)
+            if script(keys=[LEADER_KEY], args=[name, LEADER_TTL], client=real_redis) == 1:
+                winners.append(name)
+
+        threads = [threading.Thread(target=contend, args=(f"inst-{i}",)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(winners) == 1
+        assert real_redis.get(LEADER_KEY) == winners[0]
+
+
+def _loop_errors(stage: str) -> float:
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value("scheduler_loop_errors_total", {"stage": stage}) or 0.0
+
+
+class TestSchedulerSurvivesRedisErrors:
+    """Regression: a Redis timeout in the leader loop used to kill the scheduler process."""
+
+    def test_renew_error_steps_down_then_resumes(self, fake_redis):
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        _reset_shutdown()
+        renew = iter([RedisTimeoutError("Timeout reading from redis"), True, True])
+        runs = []
+
+        def renew_lock(r=None):
+            result = next(renew, True)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def fake_run_once(db):
+            runs.append(1)
+            runner_module.SHUTDOWN = True
+            return 0
+
+        before = _loop_errors("renew")
+        with patch.object(runner_module, "_try_acquire_lock", return_value=True) as acquire, \
+             patch.object(runner_module, "_renew_lock", side_effect=renew_lock), \
+             patch.object(runner_module, "run_scheduler_once", side_effect=fake_run_once), \
+             patch.object(runner_module, "recover_orphaned_executions"), \
+             patch.object(runner_module, "SessionLocal", return_value=MagicMock()), \
+             patch.object(runner_module, "scheduler_is_leader") as gauge, \
+             patch.object(runner_module, "time") as mock_time:
+            mock_time.monotonic.return_value = 0
+            mock_time.sleep = MagicMock()
+            start_scheduler(redis=fake_redis)  # must not raise
+
+        assert _loop_errors("renew") == before + 1
+        assert acquire.call_count == 2  # stepped down, then re-acquired
+        assert runs == [1]  # scheduling resumed after recovery
+        # gauge went 1 (leader) -> 0 (stepped down) -> 1 (re-acquired)
+        sets = [c[0][0] for c in gauge.set.call_args_list]
+        assert sets[:3] == [1, 0, 1]
+
+    def test_renew_error_does_not_schedule_in_that_cycle(self, fake_redis):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        _reset_shutdown()
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 2:
+                runner_module.SHUTDOWN = True
+
+        acquire = iter([True, RedisConnectionError("down"), RedisConnectionError("down")])
+
+        def try_acquire(r=None):
+            result = next(acquire)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with patch.object(runner_module, "_try_acquire_lock", side_effect=try_acquire), \
+             patch.object(runner_module, "_renew_lock", side_effect=RedisConnectionError("down")), \
+             patch.object(runner_module, "run_scheduler_once") as run_once, \
+             patch.object(runner_module, "time") as mock_time:
+            mock_time.monotonic.return_value = 0
+            mock_time.sleep = sleep
+            start_scheduler(redis=fake_redis)
+
+        run_once.assert_not_called()  # never schedules without a confirmed lock
+        assert sleeps == [STANDBY_RETRY_INTERVAL, STANDBY_RETRY_INTERVAL]
+
+    def test_backpressure_error_skips_cycle(self, fake_redis):
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        _reset_shutdown()
+        checks = iter([RedisTimeoutError("llen timed out"), (False, None)])
+
+        def check_bp(r, active):
+            result = next(checks)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        runs = []
+
+        def fake_run_once(db):
+            runs.append(1)
+            runner_module.SHUTDOWN = True
+            return 0
+
+        before = _loop_errors("backpressure")
+        with patch.object(runner_module, "_renew_lock", return_value=True), \
+             patch.object(runner_module, "is_feature_enabled", return_value=True), \
+             patch.object(runner_module, "_inject_canary"), \
+             patch.object(runner_module, "_check_backpressure", side_effect=check_bp), \
+             patch.object(runner_module, "run_scheduler_once", side_effect=fake_run_once), \
+             patch.object(runner_module, "recover_orphaned_executions"), \
+             patch.object(runner_module, "sweep_blocked_executions"), \
+             patch.object(runner_module, "SessionLocal", return_value=MagicMock()), \
+             patch.object(runner_module, "time") as mock_time:
+            mock_time.monotonic.return_value = 0
+            mock_time.sleep = MagicMock()
+            start_scheduler(redis=fake_redis)
+
+        assert _loop_errors("backpressure") == before + 1
+        assert runs == [1]  # only the healthy cycle scheduled
+
+    def test_release_error_on_shutdown_is_not_fatal(self, fake_redis):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        _reset_shutdown()
+
+        def immediate_shutdown(db):
+            runner_module.SHUTDOWN = True
+            return 0
+
+        before = _loop_errors("release")
+        with patch.object(runner_module, "_renew_lock", return_value=True), \
+             patch.object(runner_module, "_release_lock", side_effect=RedisConnectionError("gone")), \
+             patch.object(runner_module, "run_scheduler_once", side_effect=immediate_shutdown), \
+             patch.object(runner_module, "recover_orphaned_executions"), \
+             patch.object(runner_module, "SessionLocal", return_value=MagicMock()), \
+             patch.object(runner_module, "scheduler_is_leader") as gauge, \
+             patch.object(runner_module, "time") as mock_time:
+            mock_time.monotonic.return_value = 0
+            mock_time.sleep = MagicMock()
+            start_scheduler(redis=fake_redis)  # must not raise
+
+        assert _loop_errors("release") == before + 1
+        assert gauge.set.call_args_list[-1][0][0] == 0
+
+    def test_survives_real_connection_refused(self):
+        # Real redis-py client against a closed port: genuine error path.
+        import redis
+        from queues.redis_client import build_retry_policy
+
+        _reset_shutdown()
+        client = redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.2,
+                             retry=build_retry_policy(), decode_responses=True)
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            runner_module.SHUTDOWN = True
+
+        before = _loop_errors("acquire")
+        with patch.object(runner_module, "time") as mock_time:
+            mock_time.monotonic.return_value = 0
+            mock_time.sleep = sleep
+            start_scheduler(redis=client)  # must not raise
+
+        assert _loop_errors("acquire") == before + 1
+        assert sleeps == [STANDBY_RETRY_INTERVAL]

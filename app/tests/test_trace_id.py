@@ -254,8 +254,11 @@ class TestWorkerTraceId:
             max_retries=3, base_delay=0,
         )
 
-        # Find the re-enqueued payload
+        # Find the re-enqueued payload (after its retry delay is over)
         from constants import queue_for_priority
+
+        from tests.conftest import make_delayed_due
+        make_delayed_due(fake_redis)
         queue = queue_for_priority(job.priority)
         items = fake_redis.lrange(queue, 0, -1)
         assert len(items) >= 1

@@ -63,7 +63,7 @@ class TestEventType:
     def test_all_event_types_present(self):
         expected = {
             "CREATED", "STARTED", "SUCCEEDED", "FAILED",
-            "RETRYING", "RATE_LIMITED", "BLOCKED", "DLQ", "REPLAYED",
+            "RETRYING", "RATE_LIMITED", "BLOCKED", "DLQ", "REPLAYED", "RECOVERED",
             "WEBHOOK_SENT", "WEBHOOK_FAILED",
         }
         assert expected == {e.value for e in EventType}

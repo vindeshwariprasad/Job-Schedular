@@ -1,7 +1,7 @@
 """add audit_logs table
 
-Revision ID: a1b2c3d4e5f6
-Revises: f6a7b8c9d0e1
+Revision ID: j0k1l2m3n4o5
+Revises: i9j0k1l2m3n4
 Create Date: 2026-12-07 00:00:00.000000
 
 """
@@ -11,8 +11,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "a1b2c3d4e5f6"
-down_revision: str | Sequence[str] = "f6a7b8c9d0e1"
+revision: str = "j0k1l2m3n4o5"
+down_revision: str | Sequence[str] = "i9j0k1l2m3n4"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

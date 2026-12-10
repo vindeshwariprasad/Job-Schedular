@@ -21,20 +21,22 @@ describe("DLQ API", () => {
     replayDLQ = mod.replayDLQ;
   });
 
-  it("getDLQ calls with pagination", async () => {
-    api.get.mockResolvedValue({ data: { items: [], total: 0 } });
+  it("getDLQ sends cursor and direction when navigating", async () => {
+    api.get.mockResolvedValue({ data: { items: [] } });
 
-    await getDLQ(2, 10);
+    await getDLQ({ cursor: "xyz", direction: "next", size: 10 });
 
-    expect(api.get).toHaveBeenCalledWith("/admin/dlq", { params: { page: 2, size: 10 } });
+    expect(api.get).toHaveBeenCalledWith("/admin/dlq", {
+      params: { size: 10, cursor: "xyz", direction: "next" },
+    });
   });
 
-  it("getDLQ uses default pagination", async () => {
+  it("getDLQ first page sends only size", async () => {
     api.get.mockResolvedValue({ data: { items: [] } });
 
     await getDLQ();
 
-    expect(api.get).toHaveBeenCalledWith("/admin/dlq", { params: { page: 1, size: 20 } });
+    expect(api.get).toHaveBeenCalledWith("/admin/dlq", { params: { size: 20 } });
   });
 
   it("replayDLQ calls POST with execution ID", async () => {

@@ -25,21 +25,24 @@ describe("Jobs API", () => {
     getJobDependents = mod.getJobDependents;
   });
 
-  it("getJobs calls GET /jobs with pagination", async () => {
-    api.get.mockResolvedValue({ data: { items: [], total: 0 } });
+  it("getJobs sends cursor and direction when navigating", async () => {
+    const page = { items: [], next_cursor: null, prev_cursor: "p", has_more: false };
+    api.get.mockResolvedValue({ data: page });
 
-    const result = await getJobs(2, 10);
+    const result = await getJobs({ cursor: "abc", direction: "prev", size: 10 });
 
-    expect(api.get).toHaveBeenCalledWith("/jobs", { params: { page: 2, size: 10 } });
-    expect(result).toEqual({ items: [], total: 0 });
+    expect(api.get).toHaveBeenCalledWith("/jobs", {
+      params: { size: 10, cursor: "abc", direction: "prev" },
+    });
+    expect(result).toEqual(page);
   });
 
-  it("getJobs uses default pagination", async () => {
+  it("getJobs first page sends only size", async () => {
     api.get.mockResolvedValue({ data: { items: [] } });
 
     await getJobs();
 
-    expect(api.get).toHaveBeenCalledWith("/jobs", { params: { page: 1, size: 20 } });
+    expect(api.get).toHaveBeenCalledWith("/jobs", { params: { size: 20 } });
   });
 
   it("createJob calls POST /jobs", async () => {

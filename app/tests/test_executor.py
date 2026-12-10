@@ -3,8 +3,8 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from utils.safe_math import MAX_EXPRESSION_LENGTH
 from worker.executor import (
-    MAX_EXPRESSION_LENGTH,
     _execute_api_call,
     _execute_math,
     _execute_string,
@@ -70,11 +70,7 @@ class TestApiCallExecutor:
         mock_response.text = '{"data": "ok"}'
 
         with self._patch_circuit(), \
-             patch("worker.executor.httpx.Client") as MockClient:
-            MockClient.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                request=MagicMock(return_value=mock_response)
-            ))
-            MockClient.return_value.__exit__ = MagicMock(return_value=False)
+             patch("worker.executor.safe_request", MagicMock(return_value=mock_response)):
             result = _execute_api_call(job)
 
         assert result["status_code"] == 200
@@ -87,11 +83,7 @@ class TestApiCallExecutor:
         mock_response.text = "Not Found"
 
         with self._patch_circuit() as mock_cb_patch, \
-             patch("worker.executor.httpx.Client") as MockClient:
-            MockClient.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                request=MagicMock(return_value=mock_response)
-            ))
-            MockClient.return_value.__exit__ = MagicMock(return_value=False)
+             patch("worker.executor.safe_request", MagicMock(return_value=mock_response)):
             with pytest.raises(RuntimeError, match="API call failed: 404"):
                 _execute_api_call(job)
             # 4xx should NOT record a circuit breaker failure
@@ -105,11 +97,7 @@ class TestApiCallExecutor:
         mock_response.text = "Service Unavailable"
 
         with self._patch_circuit() as mock_cb_patch, \
-             patch("worker.executor.httpx.Client") as MockClient:
-            MockClient.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                request=MagicMock(return_value=mock_response)
-            ))
-            MockClient.return_value.__exit__ = MagicMock(return_value=False)
+             patch("worker.executor.safe_request", MagicMock(return_value=mock_response)):
             with pytest.raises(RuntimeError, match="API call failed: 503"):
                 _execute_api_call(job)
             mock_cb_patch.return_value.record_failure.assert_called_once()
@@ -122,11 +110,7 @@ class TestApiCallExecutor:
         mock_response.text = '{"ok": true}'
 
         with self._patch_circuit() as mock_cb_patch, \
-             patch("worker.executor.httpx.Client") as MockClient:
-            MockClient.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                request=MagicMock(return_value=mock_response)
-            ))
-            MockClient.return_value.__exit__ = MagicMock(return_value=False)
+             patch("worker.executor.safe_request", MagicMock(return_value=mock_response)):
             _execute_api_call(job)
             mock_cb_patch.return_value.record_success.assert_called_once()
 
@@ -147,11 +131,7 @@ class TestApiCallExecutor:
         job = _make_job("api_call", {"url": "https://example.com"})
 
         with self._patch_circuit() as mock_cb_patch, \
-             patch("worker.executor.httpx.Client") as MockClient:
-            MockClient.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                request=MagicMock(side_effect=__import__("httpx").ConnectError("refused"))
-            ))
-            MockClient.return_value.__exit__ = MagicMock(return_value=False)
+             patch("worker.executor.safe_request", MagicMock(side_effect=__import__("httpx").ConnectError("refused"))):
             with pytest.raises(RuntimeError, match="Connection failed"):
                 _execute_api_call(job)
             mock_cb_patch.return_value.record_failure.assert_called_once()

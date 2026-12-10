@@ -90,6 +90,19 @@ class ChaosRedis(FakeRedis):
         self._maybe_fail("brpoplpush")
         return super().brpoplpush(src, dst, timeout)
 
+    def rpoplpush(self, src, dst):
+        self._maybe_fail("rpoplpush")
+        return super().rpoplpush(src, dst)
+
+    def register_script(self, script):
+        run = super().register_script(script)
+
+        def chaotic(keys=(), args=(), client=None):
+            self._maybe_fail("eval")  # Lua scripts (delay queue) fail like EVAL/EVALSHA would
+            return run(keys=keys, args=args, client=client)
+
+        return chaotic
+
     def set(self, key, value, nx=False, xx=False, ex=None):
         self._maybe_fail("set")
         return super().set(key, value, nx=nx, xx=xx, ex=ex)
@@ -240,29 +253,37 @@ class TestRedisFailureDuringExecution:
         assert ex.status == ExecutionStatus.SUCCESS
 
     def test_redis_dies_during_retry_reenqueue(self, db_with_for_update, chaos_redis):
-        """When lpush fails during retry re-enqueue, the execution stays
-        in DB as PENDING. Orphan recovery will pick it up later."""
+        """When scheduling the delayed retry fails, the execution stays in the
+        DB as PENDING and is NOT pushed back immediately (that would skip the
+        backoff). Orphan recovery re-enqueues it later."""
         db = db_with_for_update
         job = _create_job(db)
         _create_execution(db, job_id=job.id, execution_id="exec-retry")
 
         task_json = json.dumps({"execution_id": "exec-retry", "job_id": job.id, "trace_id": "trace-001"})
         chaos_redis.lpush(QUEUE_PROCESSING, task_json)
-
-        # lpush fails after 1 success (the rate-limit re-enqueue works, retry fails)
-        chaos_redis.set_failure("lpush", ConnectionError("Redis gone"), after=1)
+        chaos_redis.set_failure("eval", ConnectionError("Redis gone"))  # the delay-queue script
 
         with patch("worker.worker.redis_client", chaos_redis), \
              patch("worker.worker.SessionLocal", return_value=db), \
-             patch("worker.worker.execute_job", side_effect=RuntimeError("job failed")), \
-             patch("worker.worker.time.sleep"):
+             patch("worker.worker.is_rate_limited", return_value=False), \
+             patch("worker.worker.execute_job", side_effect=RuntimeError("job failed")):
             from worker.worker import handle_task
-            handle_task(task_json)
+            handle_task(task_json)  # must not raise
 
-        # The task gets re-pushed to MEDIUM by handle_task's except block
-        # (the lpush in handle_failure's retry path fails, exception propagates)
-        medium_items = chaos_redis.lrange(QUEUE_READY_MEDIUM, 0, -1)
-        assert len(medium_items) >= 1
+        ex = db.query(Execution).filter(Execution.execution_id == "exec-retry").one()
+        assert ex.status == ExecutionStatus.PENDING and ex.attempt == 2
+        assert chaos_redis.llen(QUEUE_READY_MEDIUM) == 0  # not re-pushed early
+        assert chaos_redis.llen(QUEUE_PROCESSING) == 0  # claim released
+
+        # Later, with Redis healthy again, orphan recovery finds and re-enqueues it.
+        chaos_redis.clear_all_failures()
+        ex.created_at = datetime.now(UTC) - timedelta(seconds=120)
+        db.commit()
+        with patch("scheduler.scheduler.redis_client", chaos_redis):
+            from scheduler.scheduler import recover_orphaned_executions
+            recover_orphaned_executions(db)
+        assert chaos_redis.llen(QUEUE_READY_MEDIUM) == 1
 
     def test_redis_dies_during_rate_limit_check(self, db_with_for_update, chaos_redis):
         """When pipeline execute() fails during rate limit check,
@@ -390,7 +411,7 @@ class TestOrphanRecoveryAfterCrash:
     """Validates recover_orphaned_executions finds and re-enqueues lost executions."""
 
     def test_stuck_running_execution_recovered(self, db_with_for_update):
-        """RUNNING execution past VISIBILITY_TIMEOUT is reset to PENDING and re-enqueued."""
+        """RUNNING execution whose worker stopped heartbeating is re-queued by the watchdog."""
         db = db_with_for_update
         job = _create_job(db)
 
@@ -400,16 +421,17 @@ class TestOrphanRecoveryAfterCrash:
             trace_id="trace-001",
             status=ExecutionStatus.RUNNING,
             attempt=1,
+            worker_id="dead-worker",
             started_at=datetime.now(UTC) - timedelta(seconds=120),
+            heartbeat_at=datetime.now(UTC) - timedelta(seconds=120),
             created_at=datetime.now(UTC) - timedelta(seconds=120),
         )
         db.add(ex)
         db.commit()
 
         fake_redis = FakeRedis()
-        with patch("scheduler.scheduler.redis_client", fake_redis):
-            from scheduler.scheduler import recover_orphaned_executions
-            recover_orphaned_executions(db)
+        from scheduler.watchdog import recover_stale_running
+        recover_stale_running(db, fake_redis, timeout=30)
 
         ex = db.query(Execution).filter(Execution.execution_id == "exec-stuck").first()
         assert ex.status == ExecutionStatus.PENDING
@@ -621,8 +643,7 @@ class TestPubSubFailureIsolation:
         assert ex.attempt == 2
 
     def test_publish_fails_during_orphan_recovery(self, db_with_for_update):
-        """Orphan recovery doesn't call publish, so this test verifies
-        that recovery works even when publish is broken on the redis instance."""
+        """Watchdog recovery still re-queues the job when Pub/Sub (live updates) is down."""
         db = db_with_for_update
         job = _create_job(db)
 
@@ -632,7 +653,9 @@ class TestPubSubFailureIsolation:
             trace_id="trace-001",
             status=ExecutionStatus.RUNNING,
             attempt=1,
+            worker_id="dead-worker",
             started_at=datetime.now(UTC) - timedelta(seconds=120),
+            heartbeat_at=datetime.now(UTC) - timedelta(seconds=120),
             created_at=datetime.now(UTC) - timedelta(seconds=120),
         )
         db.add(ex)
@@ -641,9 +664,8 @@ class TestPubSubFailureIsolation:
         chaos = ChaosRedis()
         chaos.set_failure("publish", ConnectionError("Pub/Sub down"))
 
-        with patch("scheduler.scheduler.redis_client", chaos):
-            from scheduler.scheduler import recover_orphaned_executions
-            recover_orphaned_executions(db)
+        from scheduler.watchdog import recover_stale_running
+        recover_stale_running(db, chaos, timeout=30)
 
         ex = db.query(Execution).filter(Execution.execution_id == "exec-orphan-pub").first()
         assert ex.status == ExecutionStatus.PENDING
@@ -661,7 +683,7 @@ class TestLeaderElectionUnderRedisFailure:
         """set() failure during lock acquire is caught by start_scheduler's outer try/except."""
         from scheduler.runner import _try_acquire_lock
 
-        chaos_redis.set_failure("set", ConnectionError("Redis down"))
+        chaos_redis.set_failure("eval", ConnectionError("Redis down"))  # lock ops are Lua scripts
 
         with pytest.raises(ConnectionError, match="Redis down"):
             _try_acquire_lock(chaos_redis)
@@ -675,8 +697,8 @@ class TestLeaderElectionUnderRedisFailure:
         chaos_redis.clear_all_failures()
         chaos_redis.set("scheduler_leader", "test-instance:1234", nx=True, ex=30)
 
-        # Now make renew fail
-        chaos_redis.set_failure("set", ConnectionError("Redis flap"))
+        # Now make renew fail (lock ops are Lua scripts)
+        chaos_redis.set_failure("eval", ConnectionError("Redis flap"))
 
         with pytest.raises(ConnectionError, match="Redis flap"):
             _renew_lock(chaos_redis)

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { AuthProvider, useAuth } from "../../context/AuthContext";
 
@@ -93,7 +93,7 @@ describe("AuthContext", () => {
       user: { username: "testuser", email: "test@test.com" },
     });
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderWithRouter(
       <AuthProvider>
         <AuthConsumer />
@@ -115,7 +115,7 @@ describe("AuthContext", () => {
       user: { username: "newuser", email: "new@test.com" },
     });
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderWithRouter(
       <AuthProvider>
         <AuthConsumer />
@@ -136,7 +136,7 @@ describe("AuthContext", () => {
     localStorage.setItem("user", JSON.stringify({ username: "testuser" }));
     authApi.getMe.mockResolvedValue({ username: "testuser" });
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderWithRouter(
       <AuthProvider>
         <AuthConsumer />

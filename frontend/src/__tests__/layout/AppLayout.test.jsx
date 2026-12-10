@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { ThemeProvider } from "../../context/ThemeContext";
 import { AuthProvider } from "../../context/AuthContext";
@@ -56,7 +56,7 @@ describe("AppLayout", () => {
   });
 
   it("opens mobile sidebar on hamburger click", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     await renderLayout();
 
     // Find the hamburger button (mobile header)

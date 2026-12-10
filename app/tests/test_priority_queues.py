@@ -15,6 +15,8 @@ from db.models.execution import Execution, ExecutionStatus
 from db.models.job import Job
 from db.models.schedule import Schedule, ScheduleStatus
 
+from tests.conftest import make_delayed_due
+
 REDIS_PATCH = "scheduler.scheduler.redis_client"
 
 
@@ -182,6 +184,8 @@ class TestWorkerPriorityRetry:
 
         db.refresh(execution)
         assert execution.status == ExecutionStatus.PENDING
+        assert fake_redis.zcard("queue:delayed:high") == 1  # waits in the HIGH delayed set
+        make_delayed_due(fake_redis)
         # Should be in the HIGH queue, not MEDIUM
         assert fake_redis.llen(QUEUE_READY_HIGH) == 1
         assert fake_redis.llen(QUEUE_READY_MEDIUM) == 0
@@ -213,6 +217,8 @@ class TestWorkerPriorityRetry:
             from worker.worker import process_execution
             process_execution(db, fake_redis, "rate-limited-priority-001")
 
+        assert fake_redis.zcard("queue:delayed:low") == 1
+        make_delayed_due(fake_redis)
         assert fake_redis.llen(QUEUE_READY_LOW) == 1
         assert fake_redis.llen(QUEUE_READY_MEDIUM) == 0
 

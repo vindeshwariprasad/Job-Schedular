@@ -1,7 +1,7 @@
 """add webhook_url to jobs and webhook_deliveries table
 
-Revision ID: f6a7b8c9d0e1
-Revises: e5f6a7b8c9d0
+Revision ID: i9j0k1l2m3n4
+Revises: h8i9j0k1l2m3
 Create Date: 2026-12-07 00:00:00.000000
 
 """
@@ -11,8 +11,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "f6a7b8c9d0e1"
-down_revision: str | Sequence[str] = "e5f6a7b8c9d0"
+revision: str = "i9j0k1l2m3n4"
+down_revision: str | Sequence[str] = "h8i9j0k1l2m3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

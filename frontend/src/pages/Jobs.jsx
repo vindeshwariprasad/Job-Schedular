@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useCreateJob } from "../hooks/useJobs";
 import JobTable from "../components/JobTable";
-import Pagination from "../components/Pagination";
+import CursorPagination from "../components/CursorPagination";
 import DependencyPicker from "../components/DependencyPicker";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { getJobs } from "../api/jobs";
+import { useCursorPagination } from "../hooks/useCursorPagination";
 
 const PAGE_SIZE = 20;
 
@@ -40,20 +41,17 @@ function SkeletonTable() {
 }
 
 export default function Jobs() {
-  const [page, setPage] = useState(1);
   const [form, setForm] = useState(INITIAL_FORM);
+  const pagination = useCursorPagination();
 
   const createJob = useCreateJob();
 
-  const { data: jobs, isLoading } = useQuery({
-    queryKey: ["jobs", page],
-    queryFn: () => getJobs(page, PAGE_SIZE),
-  });
-
-  // Also fetch all jobs (unpaginated) for the dependency picker
-  const { data: allJobs } = useQuery({
-    queryKey: ["jobs", "all"],
-    queryFn: () => getJobs(1, 500),
+  const { cursor, direction } = pagination;
+  const { data: jobs, isLoading, isFetching } = useQuery({
+    queryKey: ["jobs", cursor, direction],
+    queryFn: () => getJobs({ cursor, direction, size: PAGE_SIZE }),
+    // Keep the current rows on screen while the next page loads (no flicker).
+    placeholderData: keepPreviousData,
   });
 
   const buildPayload = () => {
@@ -158,7 +156,6 @@ export default function Jobs() {
 
         {/* Dependency picker */}
         <DependencyPicker
-          jobs={allJobs?.items || []}
           selectedIds={form.depends_on_job_ids}
           onChange={(ids) => setForm({ ...form, depends_on_job_ids: ids })}
         />
@@ -203,12 +200,7 @@ export default function Jobs() {
       ) : (
         <>
           <JobTable jobs={jobs?.items} />
-          <Pagination
-            page={page}
-            size={PAGE_SIZE}
-            total={jobs?.total ?? 0}
-            onPageChange={setPage}
-          />
+          <CursorPagination page={jobs} pagination={pagination} isFetching={isFetching} />
         </>
       )}
     </div>

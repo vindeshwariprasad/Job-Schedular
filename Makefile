@@ -1,4 +1,4 @@
-.PHONY: dev dev-frontend test test-integration test-frontend test-all lint lint-fix format security migrate seed pre-commit docker-up docker-down docker-prod docker-logs help
+.PHONY: dev dev-frontend test test-integration test-frontend test-all lint lint-fix format security migrate migrations-check seed pre-commit docker-up docker-down docker-prod docker-logs smoke help
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -43,6 +43,16 @@ security: ## Run security scans (bandit + npm audit)
 migrate: ## Run Alembic migrations
 	PYTHONPATH=app alembic -c alembic.ini upgrade head
 
+migrations-check: ## Verify migrations: one head, no drift, rollback + round trip (uses DATABASE_URL; DESTROYS data in that DB)
+	test "$$(PYTHONPATH=app alembic -c alembic.ini heads | wc -l)" -eq 1
+	PYTHONPATH=app alembic -c alembic.ini upgrade head
+	PYTHONPATH=app alembic -c alembic.ini check
+	PYTHONPATH=app alembic -c alembic.ini downgrade -1
+	PYTHONPATH=app alembic -c alembic.ini upgrade head
+	PYTHONPATH=app alembic -c alembic.ini downgrade base
+	PYTHONPATH=app alembic -c alembic.ini upgrade head
+	PYTHONPATH=app alembic -c alembic.ini check
+
 seed: ## Seed database with sample data
 	PYTHONPATH=app python seed.py
 
@@ -62,3 +72,6 @@ docker-prod: ## Start production environment
 
 docker-logs: ## Tail Docker Compose logs
 	docker compose logs -f
+
+smoke: ## Smoke-test a running stack (needs SMOKE_USERNAME/SMOKE_PASSWORD; SMOKE_BASE_URL defaults to http://localhost:8000)
+	python scripts/smoke_test.py

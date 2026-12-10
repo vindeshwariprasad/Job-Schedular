@@ -17,6 +17,8 @@ export default function DLQTable({ entries }) {
     onSuccess: (data, executionId) => {
       queryClient.invalidateQueries({ queryKey: ["dlq"] });
       queryClient.invalidateQueries({ queryKey: ["executions"] });
+      // The DLQ page's "Total Failed" comes from user-stats.
+      queryClient.invalidateQueries({ queryKey: ["user-stats"] });
 
       setReplayed((prev) => new Set(prev).add(executionId));
       setConfirmTarget(null);

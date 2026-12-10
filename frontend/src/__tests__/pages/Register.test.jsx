@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser as sharedSetupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { AuthProvider } from "../../context/AuthContext";
 import { ThemeProvider } from "../../context/ThemeContext";
@@ -16,6 +16,23 @@ vi.mock("../../api/auth", () => ({
 }));
 
 import * as authApi from "../../api/auth";
+
+// Fast setup (see ../user.js). Submit tests fill fields with one paste (same
+// input/onChange path); one test still types real keystrokes so keyboard
+// input stays covered.
+const setupUser = () => sharedSetupUser({ delay: null });
+
+async function fill(user, placeholder, value) {
+  await user.click(screen.getByPlaceholderText(placeholder));
+  await user.paste(value);
+}
+
+async function fillForm(user) {
+  await fill(user, "Choose a username", "newuser");
+  await fill(user, "Enter your email", "new@test.com");
+  await fill(user, "Create a password", "pass123");
+  await fill(user, "Confirm your password", "pass123");
+}
 
 function renderRegister() {
   return render(
@@ -61,13 +78,13 @@ describe("Register Page", () => {
   });
 
   it("allows typing in all fields", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderRegister();
 
-    await user.type(screen.getByPlaceholderText("Choose a username"), "newuser");
-    await user.type(screen.getByPlaceholderText("Enter your email"), "new@test.com");
-    await user.type(screen.getByPlaceholderText("Create a password"), "pass123");
-    await user.type(screen.getByPlaceholderText("Confirm your password"), "pass123");
+    await user.type(screen.getByPlaceholderText("Choose a username"), "newuser"); // real keystrokes
+    await fill(user, "Enter your email", "new@test.com");
+    await fill(user, "Create a password", "pass123");
+    await fill(user, "Confirm your password", "pass123");
 
     expect(screen.getByPlaceholderText("Choose a username")).toHaveValue("newuser");
     expect(screen.getByPlaceholderText("Enter your email")).toHaveValue("new@test.com");
@@ -81,13 +98,10 @@ describe("Register Page", () => {
       user: { username: "newuser" },
     });
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderRegister();
 
-    await user.type(screen.getByPlaceholderText("Choose a username"), "newuser");
-    await user.type(screen.getByPlaceholderText("Enter your email"), "new@test.com");
-    await user.type(screen.getByPlaceholderText("Create a password"), "pass123");
-    await user.type(screen.getByPlaceholderText("Confirm your password"), "pass123");
+    await fillForm(user);
     await user.click(screen.getByText("Create Account"));
 
     await waitFor(() => {
@@ -98,13 +112,10 @@ describe("Register Page", () => {
   it("shows Creating account... while submitting", async () => {
     authApi.register.mockImplementation(() => new Promise(() => {}));
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderRegister();
 
-    await user.type(screen.getByPlaceholderText("Choose a username"), "newuser");
-    await user.type(screen.getByPlaceholderText("Enter your email"), "new@test.com");
-    await user.type(screen.getByPlaceholderText("Create a password"), "pass123");
-    await user.type(screen.getByPlaceholderText("Confirm your password"), "pass123");
+    await fillForm(user);
     await user.click(screen.getByText("Create Account"));
 
     await waitFor(() => {

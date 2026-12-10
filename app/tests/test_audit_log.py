@@ -171,6 +171,7 @@ class TestErrorCodeEnum:
             "IDEMPOTENCY_IN_PROGRESS",
             "EXECUTION_NOT_FOUND", "EXECUTION_FORBIDDEN",
             "UNKNOWN_FEATURE_FLAG", "CANNOT_CHANGE_OWN_ROLE",
+            "INVALID_CURSOR",
             "RATE_LIMITED", "SERVICE_UNAVAILABLE", "INTERNAL_ERROR",
         }
         actual = {code.value for code in ErrorCode}

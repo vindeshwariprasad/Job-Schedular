@@ -1,0 +1,64 @@
+# Prometheus alerting rules for database connection pools.
+#
+# Scrape targets: api:8000/metrics, worker:9101/metrics, scheduler:9102/metrics.
+# Load with:  rule_files: ["alerts.yml"]  in prometheus.yml.
+#
+# Metrics come from app/db/pool.py. Labels: service (api|worker|scheduler),
+# pool (async|sync).
+
+groups:
+  - name: db-connection-pool
+    rules:
+      # Sustained high utilisation: the next traffic spike will queue requests.
+      - alert: DBPoolSaturated
+        expr: |
+          sum by (service, pool) (db_pool_in_use)
+            / sum by (service, pool) (db_pool_capacity) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} DB pool above 80% for 5m"
+          description: >
+            {{ $labels.service }}/{{ $labels.pool }} is using
+            {{ $value | humanizePercentage }} of its connections. Look for slow
+            queries or long transactions before raising DB_POOL_SIZE.
+
+      # Any timeout means a caller waited pool_timeout seconds and then failed.
+      - alert: DBPoolCheckoutTimeouts
+        expr: sum by (service, pool) (increase(db_pool_checkout_timeouts_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service }} DB pool exhausted (checkout timeouts)"
+          description: >
+            {{ $value }} checkouts timed out in 5m on {{ $labels.service }}/{{ $labels.pool }}.
+            Requests or jobs are failing because no connection was available.
+
+      # Waiting for a connection is adding latency even without timeouts.
+      - alert: DBPoolSlowCheckout
+        expr: |
+          histogram_quantile(0.95,
+            sum by (service, pool, le) (rate(db_pool_checkout_wait_seconds_bucket[5m]))
+          ) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} p95 DB connection wait > 100ms"
+          description: >
+            p95 time to get a connection on {{ $labels.service }}/{{ $labels.pool }}
+            is {{ $value | humanizeDuration }}.
+
+      # Configured pools could together open more connections than Postgres allows.
+      - alert: DBConnectionBudgetExceeded
+        expr: sum(db_pool_capacity) > 0.8 * max(postgres_max_connections)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DB pools may exceed 80% of Postgres max_connections"
+          description: >
+            All pools together may open {{ $value }} connections, more than 80% of
+            Postgres max_connections. Reduce DB_POOL_SIZE/DB_MAX_OVERFLOW, or add
+            a connection pooler (PgBouncer) before adding more replicas.

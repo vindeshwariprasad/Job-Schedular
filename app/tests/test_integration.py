@@ -7,6 +7,7 @@ Uses FastAPI TestClient + direct function calls to scheduler/worker,
 all against in-memory SQLite + FakeRedis. No external services needed.
 """
 
+import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -332,6 +333,221 @@ class TestAuthIntegration:
 
 # ── Job CRUD Integration Tests ──────────────────────
 
+class TestCursorPaginationApi:
+    """Cursor pagination through the real HTTP layer for all five list endpoints."""
+
+    def _user(self, client, name):
+        resp = client.post("/api/v1/auth/register", json={
+            "username": name, "email": f"{name}@example.com", "password": "TestPass1",
+        })
+        return auth_headers(resp.json()["access_token"]), resp.json()["user"]["id"]
+
+    def _jobs(self, client, headers, n, prefix="job"):
+        return [
+            client.post("/api/v1/jobs", json={
+                "name": f"{prefix}-{i}", "task_type": "math", "payload": {"expression": "1+1"},
+            }, headers=headers).json()["id"]
+            for i in range(n)
+        ]
+
+    def _walk(self, client, url, headers, size, **extra):
+        pages, cursor = [], None
+        while True:
+            params = {"size": size, **extra}
+            if cursor:
+                params["cursor"] = cursor
+            resp = client.get(url, params=params, headers=headers)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            pages.append(body)
+            cursor = body["next_cursor"]
+            if not cursor:
+                return pages
+
+    def test_jobs_walk_forward_and_back(self, app_client):
+        headers, _ = self._user(app_client, "walker")
+        job_ids = self._jobs(app_client, headers, 7)
+
+        pages = self._walk(app_client, "/api/v1/jobs", headers, size=3)
+        seen = [j["id"] for p in pages for j in p["items"]]
+        assert seen == sorted(job_ids, reverse=True)
+        assert [len(p["items"]) for p in pages] == [3, 3, 1]
+        assert [p["has_more"] for p in pages] == [True, True, False]
+
+        back = app_client.get("/api/v1/jobs", params={
+            "size": 3, "cursor": pages[2]["prev_cursor"], "direction": "prev",
+        }, headers=headers).json()
+        assert [j["id"] for j in back["items"]] == [j["id"] for j in pages[1]["items"]]
+
+    def test_jobs_response_shape(self, app_client):
+        headers, _ = self._user(app_client, "shape")
+        self._jobs(app_client, headers, 1)
+        body = app_client.get("/api/v1/jobs", headers=headers).json()
+        assert set(body) == {"items", "next_cursor", "prev_cursor", "has_more"}
+
+    def test_old_page_param_is_ignored(self, app_client):
+        # Switched over completely: ?page= no longer exists, so it has no effect.
+        headers, _ = self._user(app_client, "legacy")
+        self._jobs(app_client, headers, 3)
+        default = app_client.get("/api/v1/jobs", params={"size": 2}, headers=headers).json()
+        legacy = app_client.get("/api/v1/jobs", params={"size": 2, "page": 2}, headers=headers).json()
+        assert legacy["items"] == default["items"]
+
+    @pytest.mark.parametrize(
+        ("params", "status"),
+        [
+            ({"cursor": "garbage"}, 400),
+            ({"cursor": "x" * 257}, 422),
+            ({"direction": "sideways"}, 422),
+            ({"size": 0}, 422),
+            ({"size": 101}, 422),
+        ],
+    )
+    def test_invalid_params(self, app_client, params, status):
+        headers, _ = self._user(app_client, "badparams")
+        resp = app_client.get("/api/v1/jobs", params=params, headers=headers)
+        assert resp.status_code == status
+        if status == 400:
+            assert resp.json()["detail"]["error_code"] == "INVALID_CURSOR"
+
+    def test_other_users_cursor_cannot_reveal_their_jobs(self, app_client):
+        headers_a, _ = self._user(app_client, "alice2")
+        headers_b, _ = self._user(app_client, "bob2")
+        a_ids = self._jobs(app_client, headers_a, 5, prefix="alice")
+        b_ids = self._jobs(app_client, headers_b, 2, prefix="bob")
+
+        a_cursor = app_client.get("/api/v1/jobs", params={"size": 1}, headers=headers_a).json()["next_cursor"]
+        stolen = app_client.get("/api/v1/jobs", params={"cursor": a_cursor, "size": 100}, headers=headers_b)
+        assert stolen.status_code == 200
+        returned = {j["id"] for j in stolen.json()["items"]}
+        assert returned <= set(b_ids)
+        assert not returned & set(a_ids)
+
+    def test_search_and_cursor_combined(self, app_client):
+        headers, _ = self._user(app_client, "combo")
+        self._jobs(app_client, headers, 5, prefix="etl")
+        self._jobs(app_client, headers, 5, prefix="report")
+        pages = self._walk(app_client, "/api/v1/jobs", headers, size=2, q="etl")
+        names = [j["name"] for p in pages for j in p["items"]]
+        assert names == [f"etl-{i}" for i in range(4, -1, -1)]
+
+    def test_audit_log_paginates_for_admin(self, app_client, integration_db):
+        from db.models.audit_log import AuditLog
+        from db.models.user import User
+
+        headers, user_id = self._user(app_client, "auditor")
+        integration_db.query(User).filter(User.id == user_id).update({"role": "ADMIN"})
+        integration_db.query(AuditLog).delete()
+        integration_db.add_all(
+            AuditLog(user_id=user_id, action="CREATE_JOB", resource_type="job", resource_id=str(i))
+            for i in range(5)
+        )
+        integration_db.commit()
+
+        pages = self._walk(app_client, "/api/v1/admin/audit-log", headers, size=2)
+        resource_ids = [e["resource_id"] for p in pages for e in p["items"]]
+        assert resource_ids == ["4", "3", "2", "1", "0"]
+
+        filtered = self._walk(app_client, "/api/v1/admin/audit-log", headers, size=2, action="DELETE_JOB")
+        assert filtered[0]["items"] == []
+
+    def test_audit_log_requires_admin(self, app_client):
+        headers, _ = self._user(app_client, "notadmin")
+        assert app_client.get("/api/v1/admin/audit-log", headers=headers).status_code == 403
+
+    def test_webhook_deliveries_paginate(self, app_client, integration_db):
+        from db.models.webhook_delivery import WebhookDelivery
+
+        headers, _ = self._user(app_client, "hooker")
+        (job_id,) = self._jobs(app_client, headers, 1)
+        integration_db.add_all(
+            WebhookDelivery(job_id=job_id, execution_id=f"exec-{i}", webhook_url="https://example.com/h",
+                            payload="{}", status="DELIVERED", attempt=1)
+            for i in range(5)
+        )
+        integration_db.commit()
+
+        pages = self._walk(app_client, f"/api/v1/jobs/{job_id}/webhook-deliveries", headers, size=2)
+        assert [d["execution_id"] for p in pages for d in p["items"]] == [f"exec-{i}" for i in range(4, -1, -1)]
+
+        # A cursor from the jobs list is rejected here (it belongs to a different list).
+        self._jobs(app_client, headers, 1)
+        jobs_cursor = app_client.get("/api/v1/jobs", params={"size": 1}, headers=headers).json()["next_cursor"]
+        resp = app_client.get(f"/api/v1/jobs/{job_id}/webhook-deliveries",
+                              params={"cursor": jobs_cursor}, headers=headers)
+        assert resp.status_code == 400
+        assert resp.json()["detail"]["error_code"] == "INVALID_CURSOR"
+
+
+class TestJobSearchFilters:
+    """GET /jobs?q=&is_active= — server-side search used by the dependency picker."""
+
+    def _setup(self, client, db, names, username="searcher"):
+        resp = client.post("/api/v1/auth/register", json={
+            "username": username, "email": f"{username}@example.com", "password": "TestPass1",
+        })
+        headers = auth_headers(resp.json()["access_token"])
+        ids = {}
+        for name in names:
+            r = client.post("/api/v1/jobs", json={
+                "name": name, "task_type": "math", "payload": {"expression": "1+1"},
+            }, headers=headers)
+            ids[name] = r.json()["id"]
+        return headers, ids
+
+    def _names(self, client, headers, **params):
+        resp = client.get("/api/v1/jobs", params=params, headers=headers)
+        assert resp.status_code == 200, resp.text
+        return [j["name"] for j in resp.json()["items"]]
+
+    def test_name_search_is_case_insensitive_substring(self, app_client, integration_db):
+        headers, _ = self._setup(app_client, integration_db, ["Nightly Backup", "backup-db", "Report"])
+        assert sorted(self._names(app_client, headers, q="BACKUP")) == ["Nightly Backup", "backup-db"]
+
+    def test_wildcards_match_literally(self, app_client, integration_db):
+        headers, _ = self._setup(app_client, integration_db, ["50% off", "500 items", "a_b", "axb"])
+        assert self._names(app_client, headers, q="50%") == ["50% off"]
+        assert self._names(app_client, headers, q="a_b") == ["a_b"]
+        assert self._names(app_client, headers, q="%") == ["50% off"]
+
+    def test_is_active_filter(self, app_client, integration_db):
+        headers, ids = self._setup(app_client, integration_db, ["Live", "Retired"])
+        integration_db.query(Job).filter(Job.id == ids["Retired"]).update({"is_active": False})
+        integration_db.commit()
+        assert self._names(app_client, headers, is_active="true") == ["Live"]
+        assert self._names(app_client, headers, is_active="false") == ["Retired"]
+        assert sorted(self._names(app_client, headers)) == ["Live", "Retired"]
+
+    def test_search_combined_with_active_and_size(self, app_client, integration_db):
+        headers, ids = self._setup(app_client, integration_db, [f"etl-{i}" for i in range(5)] + ["other"])
+        integration_db.query(Job).filter(Job.id == ids["etl-0"]).update({"is_active": False})
+        integration_db.commit()
+        names = self._names(app_client, headers, q="etl", is_active="true", size=2)
+        assert names == ["etl-4", "etl-3"]  # newest first, inactive excluded, capped
+
+    def test_search_never_returns_other_users_jobs(self, app_client, integration_db):
+        headers_a, _ = self._setup(app_client, integration_db, ["shared-name"], username="alice")
+        headers_b, _ = self._setup(app_client, integration_db, ["shared-name"], username="bob")
+        resp = app_client.get("/api/v1/jobs", params={"q": "shared"}, headers=headers_b)
+        assert len(resp.json()["items"]) == 1
+
+    @pytest.mark.parametrize("q", ["", "x" * 101])
+    def test_search_length_validated(self, app_client, integration_db, q):
+        headers, _ = self._setup(app_client, integration_db, ["a"])
+        resp = app_client.get("/api/v1/jobs", params={"q": q}, headers=headers)
+        assert resp.status_code == 422
+
+    def test_whitespace_only_query_means_no_filter(self, app_client, integration_db):
+        headers, _ = self._setup(app_client, integration_db, ["one", "two"])
+        assert sorted(self._names(app_client, headers, q="   ")) == ["one", "two"]
+
+    def test_injection_style_input_is_harmless(self, app_client, integration_db):
+        headers, _ = self._setup(app_client, integration_db, ["safe"])
+        for q in ["' OR 1=1 --", "\\", "%' ; DROP TABLE jobs; --"]:
+            assert self._names(app_client, headers, q=q) == []
+        assert self._names(app_client, headers) == ["safe"]
+
+
 class TestJobCRUDIntegration:
     """Test job creation, listing, retrieval, and deletion via API."""
 
@@ -414,6 +630,19 @@ class TestJobCRUDIntegration:
         }, headers=headers)
         assert resp.status_code == 422
 
+    def test_create_job_rejects_huge_power_quickly(self, app_client):
+        """A power tower must be rejected without computing it (previously hung the API)."""
+        headers = self._register(app_client)
+        start = time.perf_counter()
+        resp = app_client.post("/api/v1/jobs", json={
+            "name": "Power Tower",
+            "task_type": "math",
+            "payload": {"expression": "9**9**9**9"},
+        }, headers=headers)
+        assert time.perf_counter() - start < 5  # previously never returned; generous for busy CI
+        assert resp.status_code == 422
+        assert "too large" in resp.text
+
 
 # ── Schedule Integration Tests ──────────────────────
 
@@ -466,6 +695,146 @@ class TestScheduleIntegration:
             "cron_expression": "not a cron",
         }, headers=headers)
         assert resp.status_code == 400
+        body = resp.json()["detail"]
+        assert body["error_code"] == "INVALID_CRON"
+        assert "expected 5 fields" in body["message"]
+
+    @pytest.mark.parametrize(
+        ("cron", "field", "position", "value", "fragment"),
+        [
+            ("75 * * * *", "minute", 1, "75", "out of range 0-59"),
+            ("*/90 * * * *", "minute", 1, "*/90", "between 1 and 59"),
+            ("0 0 * 13 *", "month", 4, "13", "out of range 1-12"),
+            ("0 9 * * Funday", "day-of-week", 5, "Funday", "name like mon"),
+        ],
+    )
+    def test_invalid_cron_reports_field_details(self, app_client, cron, field, position, value, fragment):
+        headers, job_id = self._setup(app_client)
+        resp = app_client.post(f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": cron}, headers=headers)
+        assert resp.status_code == 400
+        body = resp.json()["detail"]
+        assert body["error_code"] == "INVALID_CRON"
+        assert body["field"] == field
+        assert body["position"] == position
+        assert body["value"] == value
+        assert fragment in body["message"]
+
+    @pytest.mark.parametrize(
+        ("cron", "fragment"),
+        [
+            ("* * * * * *", "seconds field is not supported"),
+            ("0 0 30 2 *", "never fires"),
+            ("@reboot", "@reboot is not supported"),
+            ("0" + " " * 200 + "* * * *", "longer than 100"),
+        ],
+    )
+    def test_invalid_cron_structural_errors(self, app_client, cron, fragment):
+        headers, job_id = self._setup(app_client)
+        resp = app_client.post(f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": cron}, headers=headers)
+        assert resp.status_code == 400
+        assert fragment in resp.json()["detail"]["message"]
+
+    def test_invalid_cron_creates_no_schedule(self, app_client):
+        headers, job_id = self._setup(app_client)
+        app_client.post(f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": "* * * * * *"}, headers=headers)
+        assert app_client.get(f"/api/v1/jobs/{job_id}/schedule", headers=headers).status_code == 404
+
+    def test_huge_cron_body_rejected_by_schema(self, app_client):
+        headers, job_id = self._setup(app_client)
+        resp = app_client.post(
+            f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": "*" * 5000}, headers=headers,
+        )
+        assert resp.status_code == 422
+
+    def test_macro_stored_in_normalized_form(self, app_client):
+        headers, job_id = self._setup(app_client)
+        resp = app_client.post(
+            f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": " @Daily "}, headers=headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["cron_expression"] == "0 0 * * *"
+
+    def test_names_stored_lowercase(self, app_client):
+        headers, job_id = self._setup(app_client)
+        resp = app_client.post(
+            f"/api/v1/jobs/{job_id}/schedule", json={"cron_expression": "0  9 * *  MON-FRI"}, headers=headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["cron_expression"] == "0 9 * * mon-fri"
+
+    # ── Preview endpoint ──
+
+    def test_preview_returns_next_runs(self, app_client):
+        headers, _ = self._setup(app_client)
+        resp = app_client.post(
+            "/api/v1/schedules/preview", json={"cron_expression": "*/15 * * * *"}, headers=headers,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cron_expression"] == "*/15 * * * *"
+        assert len(data["next_runs"]) == 5
+        runs = [datetime.fromisoformat(r) for r in data["next_runs"]]
+        assert runs == sorted(runs)
+        assert all(r.tzinfo is not None for r in runs)
+        assert all(r.minute % 15 == 0 for r in runs)
+        assert runs[0] > datetime.now(UTC)
+
+    def test_preview_custom_count(self, app_client):
+        headers, _ = self._setup(app_client)
+        resp = app_client.post(
+            "/api/v1/schedules/preview", json={"cron_expression": "@hourly", "count": 10}, headers=headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["cron_expression"] == "0 * * * *"
+        assert len(resp.json()["next_runs"]) == 10
+
+    @pytest.mark.parametrize("count", [0, 11, -1])
+    def test_preview_count_bounds(self, app_client, count):
+        headers, _ = self._setup(app_client)
+        resp = app_client.post(
+            "/api/v1/schedules/preview", json={"cron_expression": "* * * * *", "count": count}, headers=headers,
+        )
+        assert resp.status_code == 422
+
+    def test_preview_invalid_returns_field_details(self, app_client):
+        headers, _ = self._setup(app_client)
+        resp = app_client.post(
+            "/api/v1/schedules/preview", json={"cron_expression": "0 25 * * *"}, headers=headers,
+        )
+        assert resp.status_code == 400
+        body = resp.json()["detail"]
+        assert body == {
+            "error_code": "INVALID_CRON",
+            "message": "hour value '25' is out of range 0-23",
+            "field": "hour",
+            "position": 2,
+            "value": "25",
+        }
+
+    def test_preview_requires_auth(self, app_client):
+        resp = app_client.post("/api/v1/schedules/preview", json={"cron_expression": "* * * * *"})
+        assert resp.status_code == 401
+
+    def test_preview_does_not_create_schedule(self, app_client, integration_db):
+        headers, _ = self._setup(app_client)
+        app_client.post("/api/v1/schedules/preview", json={"cron_expression": "* * * * *"}, headers=headers)
+        assert integration_db.query(Schedule).count() == 0
+
+    def test_preview_pathological_inputs_are_fast(self, app_client):
+        headers, _ = self._setup(app_client)
+        payloads = [
+            "0 0 31 2 *",
+            ",".join(["1"] * 49) + " * * * *",
+            "*/1 */1 */1 */1 */1",
+            "a" * 999,
+            "' OR 1=1 --",
+            "<script>alert(1)</script> * * * *",
+        ]
+        for cron in payloads:
+            started = time.perf_counter()
+            resp = app_client.post("/api/v1/schedules/preview", json={"cron_expression": cron}, headers=headers)
+            assert time.perf_counter() - started < 5.0, cron  # guards against hangs; generous for busy CI
+            assert resp.status_code in (200, 400), (cron, resp.status_code)
 
     def test_pause_and_resume_schedule(self, app_client):
         headers, job_id = self._setup(app_client)
@@ -721,8 +1090,7 @@ class TestStatsEndpoints:
         resp = app_client.get("/api/v1/admin/dlq/executions", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
-        assert "items" in data
-        assert "total" in data
+        assert set(data) == {"items", "next_cursor", "prev_cursor", "has_more"}
 
     def test_queue_stats(self, app_client, integration_redis):
         from unittest.mock import MagicMock

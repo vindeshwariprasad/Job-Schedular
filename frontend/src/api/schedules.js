@@ -16,6 +16,10 @@ export const resumeSchedule = (jobId) =>
   api.patch(`/jobs/${jobId}/schedule/resume`)
        .then(res => res.data);
 
+export const previewSchedule = (cronExpression, count = 5, signal) =>
+  api.post(`/schedules/preview`, { cron_expression: cronExpression, count }, { signal })
+       .then(res => res.data);
+
 export const deleteSchedule = (jobId) =>
   api.delete(`/jobs/${jobId}/schedule`)
        .then(res => res.data);

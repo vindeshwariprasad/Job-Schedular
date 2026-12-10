@@ -2,8 +2,22 @@ venv/
 __pycache__/
 *.pyc
 .pytest_cache/
-.env
 node_modules/
 frontend/dist/
 .git/
 *.egg-info/
+
+# Secrets: never bake env files into an image. A bare ".env" pattern only
+# matches the build-context root, so app/.env was being copied into the
+# image (COPY app/ .). Configuration comes from env_file / environment at
+# runtime instead.
+**/.env
+**/.env.*
+
+# Local caches and reports
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.hypothesis/
+**/htmlcov/
+**/.coverage

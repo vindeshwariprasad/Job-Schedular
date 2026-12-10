@@ -16,6 +16,8 @@ from worker.worker import (
     update_queue_metrics,
 )
 
+from tests.conftest import make_delayed_due
+
 
 class TestPublishUpdate:
     """Tests for Redis pub/sub publish function."""
@@ -154,11 +156,17 @@ class TestProcessExecutionExtended:
         db.add(ex)
         db.commit()
 
+        fake_redis.now = 1000.0
         with patch("worker.worker.is_rate_limited", return_value=True):
             process_execution(db, fake_redis, "rate-limited-001")
 
         db.refresh(ex)
         assert ex.status == ExecutionStatus.PENDING
+        # Short jittered wait (1-2s) instead of an immediate re-push that spun the job.
+        assert fake_redis.llen("queue:ready:medium") == 0
+        (_, due), = fake_redis.zrange("queue:delayed:medium", 0, -1, withscores=True)
+        assert 1001.0 <= due <= 1002.0
+        make_delayed_due(fake_redis)
         assert fake_redis.llen("queue:ready:medium") == 1
 
     def test_success_sets_finished_at(self, db, sample_job, fake_redis):
@@ -269,16 +277,24 @@ class TestHandleFailureExtended:
         db.commit()
         return ex
 
-    def test_exponential_backoff_delay(self, db, sample_job, fake_redis):
-        """Retry delay should follow exponential backoff."""
-        execution = self._make_execution(db, sample_job.id, attempt=2)
+    # attempt is incremented before the delay is computed (same formula the old
+    # time.sleep used): failing attempt 1 -> attempt 2 -> 5 * 2^(2-1) = 10s.
+    @pytest.mark.parametrize(("attempt", "expected_delay"), [(1, 10), (2, 20), (3, 40)])
+    def test_exponential_backoff_delay(self, db, sample_job, fake_redis, attempt, expected_delay):
+        """Retry waits base_delay * 2^(new_attempt-1) in the delayed queue - without
+        blocking the worker thread (it used to time.sleep for the whole backoff)."""
+        execution = self._make_execution(db, sample_job.id, attempt=attempt)
+        fake_redis.now = 1000.0
 
         import time
-        start = time.time()
-        handle_failure(db, fake_redis, execution, sample_job, RuntimeError("err"), max_retries=5, base_delay=0)
-        elapsed = time.time() - start
-        # base_delay=0 so should complete immediately
-        assert elapsed < 2
+        with patch("worker.worker.time.sleep") as sleep:
+            started = time.monotonic()
+            handle_failure(db, fake_redis, execution, sample_job, RuntimeError("err"), max_retries=5, base_delay=5)
+            assert time.monotonic() - started < 2
+        sleep.assert_not_called()
+
+        (_, due), = fake_redis.zrange("queue:delayed:medium", 0, -1, withscores=True)
+        assert due == 1000.0 + expected_delay
 
     def test_dlq_entry_has_correct_payload(self, db, sample_job, fake_redis):
         """DLQ entry should contain job_id and execution_id in payload."""
@@ -304,6 +320,7 @@ class TestHandleFailureExtended:
         execution = self._make_execution(db, sample_job.id, attempt=1)
 
         handle_failure(db, fake_redis, execution, sample_job, RuntimeError("temp"), max_retries=3, base_delay=0)
+        make_delayed_due(fake_redis)
 
         items = fake_redis.lrange("queue:ready:medium", 0, -1)
         payload = json.loads(items[0])

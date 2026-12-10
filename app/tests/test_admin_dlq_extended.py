@@ -174,56 +174,70 @@ class TestQueueStats:
 
 class TestDLQListPagination:
 
-    def test_pagination_params(self, client, test_db):
-        headers = _register(client)
-
-        # Create job and DLQ entries
+    def _seed(self, test_db, n=5):
         user = test_db.query(User).first()
         job = Job(user_id=user.id, name="PagJob", task_type="api_call", payload={})
         test_db.add(job)
         test_db.commit()
-
-        for i in range(5):
-            dlq = DeadLetterJob(
-                job_id=job.id,
-                execution_id=f"dlq-page-{i}",
-                payload={},
-                error=f"Error {i}",
-            )
-            test_db.add(dlq)
+        for i in range(n):
+            test_db.add(DeadLetterJob(job_id=job.id, execution_id=f"dlq-page-{i}", payload={}, error=f"E{i}"))
         test_db.commit()
 
-        resp = client.get("/api/v1/admin/dlq/?page=1&size=2", headers=headers)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total"] == 5
-        assert len(data["items"]) == 2
-        assert data["page"] == 1
-        assert data["size"] == 2
-
-    def test_page_2(self, client, test_db):
+    def test_cursor_walk_forward(self, client, test_db):
         headers = _register(client)
-        user = test_db.query(User).first()
-        job = Job(user_id=user.id, name="PagJob2", task_type="api_call", payload={})
-        test_db.add(job)
-        test_db.commit()
+        self._seed(test_db)
 
-        for i in range(5):
-            dlq = DeadLetterJob(job_id=job.id, execution_id=f"dlq-p2-{i}", payload={}, error=f"E{i}")
-            test_db.add(dlq)
-        test_db.commit()
+        first = client.get("/api/v1/admin/dlq/", params={"size": 2}, headers=headers).json()
+        assert [i["execution_id"] for i in first["items"]] == ["dlq-page-4", "dlq-page-3"]  # newest first
+        assert first["has_more"] is True
+        assert first["prev_cursor"] is None
+        assert "total" not in first and "page" not in first
 
-        resp = client.get("/api/v1/admin/dlq/?page=2&size=2", headers=headers)
-        data = resp.json()
-        assert len(data["items"]) == 2
+        second = client.get("/api/v1/admin/dlq/", params={"size": 2, "cursor": first["next_cursor"]},
+                            headers=headers).json()
+        assert [i["execution_id"] for i in second["items"]] == ["dlq-page-2", "dlq-page-1"]
+        assert second["prev_cursor"] is not None
+
+        third = client.get("/api/v1/admin/dlq/", params={"size": 2, "cursor": second["next_cursor"]},
+                           headers=headers).json()
+        assert [i["execution_id"] for i in third["items"]] == ["dlq-page-0"]
+        assert third["has_more"] is False
+        assert third["next_cursor"] is None
+
+    def test_cursor_walk_back(self, client, test_db):
+        headers = _register(client)
+        self._seed(test_db)
+        first = client.get("/api/v1/admin/dlq/", params={"size": 2}, headers=headers).json()
+        second = client.get("/api/v1/admin/dlq/", params={"size": 2, "cursor": first["next_cursor"]},
+                            headers=headers).json()
+
+        back = client.get("/api/v1/admin/dlq/",
+                          params={"size": 2, "cursor": second["prev_cursor"], "direction": "prev"},
+                          headers=headers).json()
+        assert back["items"] == first["items"]
+        assert back["prev_cursor"] is None  # back at the top
+        assert back["has_more"] is True
 
     def test_empty_dlq(self, client):
         headers = _register(client)
         resp = client.get("/api/v1/admin/dlq/", headers=headers)
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["items"] == []
-        assert data["total"] == 0
+        assert resp.json() == {"items": [], "next_cursor": None, "prev_cursor": None, "has_more": False}
+
+    def test_executions_cursor_rejected_on_dlq(self, client, test_db):
+        headers = _register(client)
+        self._seed(test_db)
+        user = test_db.query(User).first()
+        job = test_db.query(Job).filter(Job.user_id == user.id).first()
+        for i in range(3):
+            test_db.add(Execution(job_id=job.id, execution_id=f"x-{i}", status=ExecutionStatus.SUCCESS, attempt=1))
+        test_db.commit()
+        exec_cursor = client.get("/api/v1/admin/dlq/executions", params={"size": 1},
+                                 headers=headers).json()["next_cursor"]
+
+        resp = client.get("/api/v1/admin/dlq/", params={"cursor": exec_cursor}, headers=headers)
+        assert resp.status_code == 400
+        assert resp.json()["detail"]["error_code"] == "INVALID_CURSOR"
 
 
 class TestExecutionsFilter:
@@ -248,7 +262,8 @@ class TestExecutionsFilter:
 
         resp = client.get("/api/v1/admin/dlq/executions?status=SUCCESS", headers=headers)
         data = resp.json()
-        assert data["total"] == 2
+        assert sorted(i["execution_id"] for i in data["items"]) == ["s1", "s2"]
+        assert data["has_more"] is False
 
     def test_no_filter_returns_all(self, client, test_db):
         headers = _register(client)
@@ -264,7 +279,8 @@ class TestExecutionsFilter:
 
         resp = client.get("/api/v1/admin/dlq/executions", headers=headers)
         data = resp.json()
-        assert data["total"] == 3
+        assert len(data["items"]) == 3
+        assert data["has_more"] is False
 
     def test_executions_pagination(self, client, test_db):
         headers = _register(client)
@@ -278,10 +294,55 @@ class TestExecutionsFilter:
             test_db.add(ex)
         test_db.commit()
 
-        resp = client.get("/api/v1/admin/dlq/executions?page=1&size=3", headers=headers)
+        resp = client.get("/api/v1/admin/dlq/executions?size=3", headers=headers)
         data = resp.json()
-        assert data["total"] == 10
-        assert len(data["items"]) == 3
+        assert [i["execution_id"] for i in data["items"]] == ["pag-9", "pag-8", "pag-7"]
+        assert data["has_more"] is True
+
+        # Status filter keeps applying across pages
+        seen = [i["execution_id"] for i in data["items"]]
+        cursor = data["next_cursor"]
+        while cursor:
+            data = client.get("/api/v1/admin/dlq/executions", params={"size": 3, "cursor": cursor,
+                                                                       "status": "SUCCESS"},
+                              headers=headers).json()
+            seen += [i["execution_id"] for i in data["items"]]
+            cursor = data["next_cursor"]
+        assert seen == [f"pag-{i}" for i in range(9, -1, -1)]
+
+
+class TestExecutionPublicShape:
+    def test_result_is_returned_and_internal_fields_are_not(self, client, test_db):
+        headers = _register(client)
+        user = test_db.query(User).first()
+        job = Job(user_id=user.id, name="ShapeJob", task_type="math", payload={"expression": "2+3"})
+        test_db.add(job)
+        test_db.commit()
+        test_db.add(Execution(job_id=job.id, execution_id="shape-1", status=ExecutionStatus.RUNNING, attempt=1,
+                              worker_id="prod-host-7:4242:abcd", lease_token="secret-lease",
+                              result={"expression": "2+3", "result": 5}))
+        test_db.commit()
+
+        item = client.get("/api/v1/admin/dlq/executions", headers=headers).json()["items"][0]
+        assert item["result"] == {"expression": "2+3", "result": 5}
+        for internal in ("worker_id", "lease_token", "heartbeat_at"):
+            assert internal not in item
+        assert {"execution_id", "job_id", "status", "attempt", "trace_id", "started_at",
+                "finished_at", "created_at", "error"} <= item.keys()
+
+    def test_other_users_results_are_not_visible(self, client, test_db):
+        _register(client, "owner1", "owner1@example.com")
+        owner = test_db.query(User).filter_by(username="owner1").one()
+        job = Job(user_id=owner.id, name="Private", task_type="math", payload={"expression": "1+1"})
+        test_db.add(job)
+        test_db.commit()
+        test_db.add(Execution(job_id=job.id, execution_id="priv-1", status=ExecutionStatus.SUCCESS, attempt=1,
+                              result={"secret": "owner-only"}))
+        test_db.commit()
+
+        other = _register(client, "other1", "other1@example.com")
+        data = client.get("/api/v1/admin/dlq/executions", headers=other).json()
+        assert data["items"] == []
 
 
 class TestUserStatsWithData:
@@ -315,6 +376,110 @@ class TestUserStatsWithData:
         assert data["success"] == 2
         assert data["failed"] == 1
         assert data["dlq"] == 1
+        assert data["dlq_jobs_affected"] == 1
+        assert data["dlq_latest_failure"] is not None
+
+    def test_dlq_figures_cover_whole_dlq_not_one_page(self, client, test_db):
+        """The DLQ page shows these; they must not depend on which page is on screen."""
+        from datetime import UTC, datetime, timedelta
+
+        headers = _register(client)
+        user = test_db.query(User).first()
+        jobs = [Job(user_id=user.id, name=f"J{i}", task_type="api_call", payload={}) for i in range(4)]
+        test_db.add_all(jobs)
+        test_db.commit()
+        latest = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        # 30 entries (more than one 20-row page) spread over 4 jobs; newest is on job 0.
+        for i in range(30):
+            test_db.add(DeadLetterJob(job_id=jobs[i % 4].id, execution_id=f"w-{i}", payload={}, error="e",
+                                      failed_at=latest - timedelta(minutes=i)))
+        # Another user's DLQ entries must not be counted.
+        other = User(username="other", email="other@example.com", hashed_password="x")
+        test_db.add(other)
+        test_db.commit()
+        other_job = Job(user_id=other.id, name="Other", task_type="api_call", payload={})
+        test_db.add(other_job)
+        test_db.commit()
+        test_db.add(DeadLetterJob(job_id=other_job.id, execution_id="x", payload={}, error="e",
+                                  failed_at=latest + timedelta(days=1)))
+        test_db.commit()
+
+        data = client.get("/api/v1/admin/dlq/user-stats", headers=headers).json()
+        assert data["dlq"] == 30
+        assert data["dlq_jobs_affected"] == 4
+        assert data["dlq_latest_failure"].startswith("2026-06-01")  # not the other user's newer entry
+
+    def test_empty_user_stats_include_dlq_figures(self, client):
+        headers = _register(client)
+        data = client.get("/api/v1/admin/dlq/user-stats", headers=headers).json()
+        assert data == {"total_executions": 0, "success": 0, "failed": 0, "dlq": 0,
+                        "dlq_jobs_affected": 0, "dlq_latest_failure": None}
+
+
+class TestReplayOwnership:
+    """Regression for an IDOR: any USER could replay any other user's DLQ entry."""
+
+    def _seed_dlq_for(self, test_db, username, email):
+        owner = User(username=username, email=email, hashed_password="x")
+        test_db.add(owner)
+        test_db.commit()
+        job = Job(user_id=owner.id, name=f"{username}-job", task_type="api_call", payload={})
+        test_db.add(job)
+        test_db.commit()
+        exec_id = f"{username}-dead"
+        test_db.add(Execution(job_id=job.id, execution_id=exec_id, status=ExecutionStatus.FAILED, attempt=3))
+        test_db.add(DeadLetterJob(job_id=job.id, execution_id=exec_id, payload={}, error="boom"))
+        test_db.commit()
+        return job, exec_id
+
+    def _replay(self, client, test_redis, exec_id, headers):
+        with patch("services.dlq_service.redis_client", test_redis):
+            return client.post(f"/api/v1/admin/dlq/{exec_id}/replay", headers=headers)
+
+    def test_other_user_cannot_replay(self, client, test_db, test_redis):
+        job, exec_id = self._seed_dlq_for(test_db, "victim", "victim@example.com")
+        attacker = _register(client, "attacker", "attacker@example.com")
+
+        resp = self._replay(client, test_redis, exec_id, attacker)
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"]["error_code"] == "EXECUTION_NOT_FOUND"
+        # Nothing happened to the victim's data
+        assert test_db.query(DeadLetterJob).filter(DeadLetterJob.execution_id == exec_id).count() == 1
+        assert test_db.query(Execution).filter(Execution.job_id == job.id,
+                                               Execution.status == ExecutionStatus.PENDING).count() == 0
+        assert all(test_redis.llen(q) == 0 for q in ("queue:ready:high", "queue:ready:medium", "queue:ready:low"))
+
+    def test_other_users_entry_looks_like_a_missing_one(self, client, test_db, test_redis):
+        _, exec_id = self._seed_dlq_for(test_db, "victim2", "victim2@example.com")
+        attacker = _register(client, "attacker2", "attacker2@example.com")
+        foreign = self._replay(client, test_redis, exec_id, attacker)
+        missing = self._replay(client, test_redis, "does-not-exist", attacker)
+        assert (foreign.status_code, foreign.json()) == (missing.status_code, missing.json())  # no existence oracle
+
+    def test_owner_can_replay(self, client, test_db, test_redis):
+        headers = _register(client, "owner", "owner@example.com")
+        user = test_db.query(User).filter(User.username == "owner").one()
+        job = Job(user_id=user.id, name="own", task_type="api_call", payload={})
+        test_db.add(job)
+        test_db.commit()
+        test_db.add(Execution(job_id=job.id, execution_id="own-dead", status=ExecutionStatus.FAILED, attempt=3))
+        test_db.add(DeadLetterJob(job_id=job.id, execution_id="own-dead", payload={}, error="boom"))
+        test_db.commit()
+
+        resp = self._replay(client, test_redis, "own-dead", headers)
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "replayed"
+
+    def test_admin_can_replay_any_users_entry(self, client, test_db, test_redis):
+        _, exec_id = self._seed_dlq_for(test_db, "someone", "someone@example.com")
+        admin = _register_admin(client)
+
+        resp = self._replay(client, test_redis, exec_id, admin)
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "replayed"
 
 
 class TestGlobalStats:

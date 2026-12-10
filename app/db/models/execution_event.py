@@ -17,6 +17,7 @@ class EventType(StrEnum):
     BLOCKED = "BLOCKED"
     DLQ = "DLQ"
     REPLAYED = "REPLAYED"
+    RECOVERED = "RECOVERED"  # watchdog: worker stopped heartbeating, job re-queued
     WEBHOOK_SENT = "WEBHOOK_SENT"
     WEBHOOK_FAILED = "WEBHOOK_FAILED"
 

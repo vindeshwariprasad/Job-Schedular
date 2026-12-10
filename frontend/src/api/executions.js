@@ -1,7 +1,9 @@
 import { api } from "./auth";
+import { cursorParams } from "./pagination";
 
-export const getExecutions = (status, page = 1, size = 20) => {
-  const params = { page, size };
+// Cursor-paginated: pass next_cursor / prev_cursor from the previous response.
+export const getExecutions = (status, page = {}) => {
+  const params = cursorParams(page);
   if (status) params.status = status;
   return api
     .get("/admin/dlq/executions", { params })
