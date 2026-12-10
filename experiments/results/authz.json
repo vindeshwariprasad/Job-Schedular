@@ -1,0 +1,286 @@
+{
+  "experiment": "authz",
+  "proves": "every cross-user / role-escalation / bad-token attempt is refused; no 5xx",
+  "passed": true,
+  "checks_passed": 47,
+  "checks_total": 47,
+  "started_utc": "2026-12-10T20:09:18+00:00",
+  "duration_s": 10.7,
+  "git_commit": "d859411+uncommitted-app-changes",
+  "machine": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.4",
+    "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "docker": {
+      "version": "28.1.1",
+      "cpus": 16,
+      "memory_gb": 7.6
+    }
+  },
+  "settings": {},
+  "numbers": {
+    "unauthorized_attempts_refused": {
+      "value": "36/36",
+      "unit": "",
+      "note": ""
+    },
+    "requests_total": {
+      "value": 55,
+      "unit": "requests",
+      "note": ""
+    },
+    "server_errors": {
+      "value": 0,
+      "unit": "5xx",
+      "note": ""
+    },
+    "login_unknown_user_median": {
+      "value": 258,
+      "unit": "ms",
+      "note": "median of 5, wrong password"
+    },
+    "login_wrong_password_median": {
+      "value": 258,
+      "unit": "ms",
+      "note": "median of 5; equal timing = no user enumeration"
+    }
+  },
+  "checks": [
+    {
+      "check": "user B GET /jobs/{A}",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B GET /jobs/{A}/dependents",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B GET /jobs/{A}/webhook-deliveries",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "user B GET /jobs/{A}/schedule",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B PATCH /jobs/{A}/schedule/pause",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B PATCH /jobs/{A}/schedule/resume",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B DELETE /jobs/{A}/schedule",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B POST /jobs/{A}/schedule",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B DELETE /jobs/{A}",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B POST /admin/dlq/a-exec-{A}/replay",
+      "pass": true,
+      "info": "404"
+    },
+    {
+      "check": "user B GET /admin/dlq/executions/a-exec-{A}/events",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "user B list /jobs contains none of A's data",
+      "pass": true,
+      "info": "0 items"
+    },
+    {
+      "check": "user B list /admin/dlq/ contains none of A's data",
+      "pass": true,
+      "info": "0 items"
+    },
+    {
+      "check": "user B list /admin/dlq/executions contains none of A's data",
+      "pass": true,
+      "info": "0 items"
+    },
+    {
+      "check": "user B can't make a job depend on A's job",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "A's job still exists",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "A's schedule unchanged",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "A's DLQ entry not replayed",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "USER denied GET /admin/audit-log",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied PATCH /admin/users/2/role",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied GET /admin/features",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied PATCH /admin/features/CANARY_ENABLED",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied GET /admin/dlq/global-stats",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied GET /admin/dlq/queues",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied GET /admin/dlq/queues/details",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER denied GET /admin/dlq/slo",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "USER could not make itself ADMIN",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "VIEWER can't create jobs",
+      "pass": true,
+      "info": "403"
+    },
+    {
+      "check": "VIEWER can read its own job list",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "no token: GET /jobs",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "no token: GET /admin/dlq/executions",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "no token: GET /auth/me",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "forged signature: GET /jobs",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "forged signature: GET /admin/dlq/executions",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "forged signature: GET /auth/me",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "alg=none: GET /jobs",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "alg=none: GET /admin/dlq/executions",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "alg=none: GET /auth/me",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "garbage: GET /jobs",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "garbage: GET /admin/dlq/executions",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "garbage: GET /auth/me",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "wrong scheme: GET /jobs",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "wrong scheme: GET /admin/dlq/executions",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "wrong scheme: GET /auth/me",
+      "pass": true,
+      "info": "401"
+    },
+    {
+      "check": "unknown username takes as long as a wrong password (no user enumeration)",
+      "pass": true,
+      "info": "unknown=258ms wrong-password=258ms"
+    },
+    {
+      "check": "no 5xx across 55 requests",
+      "pass": true,
+      "info": "[]"
+    },
+    {
+      "check": "no tracebacks in any process log",
+      "pass": true,
+      "info": ""
+    }
+  ]
+}

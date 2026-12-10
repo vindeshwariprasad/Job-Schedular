@@ -1,0 +1,213 @@
+{
+  "experiment": "load_test_realistic",
+  "proves": "API latency/throughput on the production-like stack; DB pools within budget",
+  "passed": true,
+  "checks_passed": 11,
+  "checks_total": 11,
+  "started_utc": "2026-12-10T19:43:21+00:00",
+  "duration_s": 96.6,
+  "git_commit": "d859411+uncommitted-app-changes",
+  "machine": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.4",
+    "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "docker": {
+      "version": "28.1.1",
+      "cpus": 16,
+      "memory_gb": 7.6
+    }
+  },
+  "settings": {
+    "profile": "realistic",
+    "users": 50,
+    "spawn_rate": 10,
+    "duration_s": 60,
+    "think_time_s": "1.0-2.0",
+    "api": "gunicorn, 2 uvicorn workers, no CPU limit",
+    "AUTH_RATE_LIMIT": "10000 (all users share one IP)",
+    "locust": "locust 2.32.4 (Python 3.13.4)"
+  },
+  "numbers": {
+    "requests_total": {
+      "value": 1834,
+      "unit": "requests",
+      "note": "50 users, 60s"
+    },
+    "load_generator_cpu_saturated": {
+      "value": false,
+      "unit": "",
+      "note": "if true, Locust hit its own CPU limit: throughput is a floor, not the API's maximum"
+    },
+    "throughput": {
+      "value": 30.9,
+      "unit": "req/s",
+      "note": ""
+    },
+    "latency_p50": {
+      "value": 14,
+      "unit": "ms",
+      "note": "all endpoints"
+    },
+    "latency_p95": {
+      "value": 43,
+      "unit": "ms",
+      "note": "all endpoints"
+    },
+    "latency_p99": {
+      "value": 550,
+      "unit": "ms",
+      "note": "all endpoints"
+    },
+    "error_rate": {
+      "value": 0.0,
+      "unit": "%",
+      "note": ""
+    },
+    "per_endpoint": {
+      "value": {
+        "GET /admin/dlq/executions": {
+          "requests": 273,
+          "failures": 0,
+          "p50_ms": 12,
+          "p95_ms": 21,
+          "p99_ms": 59,
+          "rps": 4.59
+        },
+        "GET /admin/dlq/user-stats": {
+          "requests": 259,
+          "failures": 0,
+          "p50_ms": 13,
+          "p95_ms": 27,
+          "p99_ms": 59,
+          "rps": 4.36
+        },
+        "GET /health": {
+          "requests": 140,
+          "failures": 0,
+          "p50_ms": 9,
+          "p95_ms": 17,
+          "p99_ms": 45,
+          "rps": 2.36
+        },
+        "GET /jobs": {
+          "requests": 450,
+          "failures": 0,
+          "p50_ms": 13,
+          "p95_ms": 25,
+          "p99_ms": 60,
+          "rps": 7.57
+        },
+        "GET /jobs/{id}": {
+          "requests": 171,
+          "failures": 0,
+          "p50_ms": 13,
+          "p95_ms": 20,
+          "p99_ms": 25,
+          "rps": 2.88
+        },
+        "POST /auth/register": {
+          "requests": 50,
+          "failures": 0,
+          "p50_ms": 530,
+          "p95_ms": 610,
+          "p99_ms": 630,
+          "rps": 0.84
+        },
+        "POST /jobs": {
+          "requests": 254,
+          "failures": 0,
+          "p50_ms": 21,
+          "p95_ms": 43,
+          "p99_ms": 84,
+          "rps": 4.27
+        },
+        "POST /jobs/{id}/schedule": {
+          "requests": 93,
+          "failures": 0,
+          "p50_ms": 21,
+          "p95_ms": 32,
+          "p99_ms": 53,
+          "rps": 1.56
+        },
+        "POST /schedules/preview": {
+          "requests": 144,
+          "failures": 0,
+          "p50_ms": 11,
+          "p95_ms": 22,
+          "p99_ms": 38,
+          "rps": 2.42
+        }
+      },
+      "unit": "",
+      "note": ""
+    },
+    "connection_budget": {
+      "value": 41.0,
+      "unit": "connections",
+      "note": "API 20 + worker 17 + scheduler 4, of 100"
+    },
+    "pool_checkout_timeouts": {
+      "value": 0,
+      "unit": "timeouts",
+      "note": ""
+    }
+  },
+  "checks": [
+    {
+      "check": "load test completed with requests sent",
+      "pass": true,
+      "info": "1834 requests"
+    },
+    {
+      "check": "zero failed requests (no 4xx/5xx)",
+      "pass": true,
+      "info": "0 failures"
+    },
+    {
+      "check": "API pool capacity = 2 workers x (5+5) = 20",
+      "pass": true,
+      "info": "20.0"
+    },
+    {
+      "check": "worker pool capacity = (10+2)+5 = 17",
+      "pass": true,
+      "info": "17.0"
+    },
+    {
+      "check": "scheduler pool capacity = 2+2 = 4",
+      "pass": true,
+      "info": "4.0"
+    },
+    {
+      "check": "zero pool checkout timeouts under load",
+      "pass": true,
+      "info": "0"
+    },
+    {
+      "check": "API metrics aggregate both gunicorn workers (checkouts >= requests)",
+      "pass": true,
+      "info": "checkouts=2235 requests=1834"
+    },
+    {
+      "check": "total connection budget well under Postgres max_connections (100)",
+      "pass": true,
+      "info": "41.0"
+    },
+    {
+      "check": "a gunicorn worker was killed and the API kept serving",
+      "pass": true,
+      "info": "killed pid 7, 200s=40/40"
+    },
+    {
+      "check": "pool capacity still 20 after the respawn (dead process dropped)",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "API healthy at the end",
+      "pass": true,
+      "info": ""
+    }
+  ]
+}

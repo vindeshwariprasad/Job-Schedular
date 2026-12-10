@@ -1,0 +1,21 @@
+# Experiment results
+
+_Generated 2026-12-10 21:43 UTC by `experiments/run_all.py`. Raw data: `results/*.json`._
+
+| Experiment | Proves | Checks | Key numbers |
+|---|---|---|---|
+| `authz` | every cross-user / role-escalation / bad-token attempt is refused; no 5xx | ✅ 47/47 | unauthorized_attempts_refused = 36/36; requests_total = 55 requests; server_errors = 0 5xx; login_unknown_user_median = 258 ms; login_wrong_password_median = 258 ms |
+| `authz_before_timing_fix` | BEFORE the fix: login returned at once for unknown usernames (no bcrypt check). Kept for the before/after comparison. | ❌ 0/1 | login_unknown_user_median = 27 ms; login_wrong_password_median = 283 ms |
+| `backpressure` | under CRITICAL overload, new work is held but the watchdog still recovers jobs | ✅ 9/9 | recovery_under_critical_backpressure = 1.0 s; new_executions_while_overloaded = 0 executions; throttled_cycles = 1 cycles |
+| `delay_queue` | retry backoff never blocks a worker thread, and the retry runs once, on time | ✅ 10/10 | other_job_ran_during_backoff_after = 0.4 s; retry_promoted_after = 40.0 s; retry_call_gap = 42.3 s |
+| `heartbeat` | a long-running job keeps heartbeating, so it is never mistaken for dead | ✅ 9/9 | heartbeats_during_job = 8 beats; max_heartbeat_age = 0.9 s |
+| `leader_election` | never two leaders; fast resume after a Redis blip; standby takes over | ✅ 6/6 | leader_samples = 170 samples; double_leader_samples = 0 samples; resume_after_redis_blip = 0.0 s; failover_after_leader_crash = 34.4 s |
+| `lease_fencing` | a stale worker's late result is rejected; the newer run's result stands | ✅ 8/8 | stale_results_discarded = 1 result; results_recorded = 1 result |
+| `load_test_realistic` | API latency/throughput on the production-like stack; DB pools within budget | ✅ 11/11 | requests_total = 1834 requests; load_generator_cpu_saturated = False; throughput = 30.9 req/s; latency_p50 = 14 ms; latency_p95 = 43 ms; latency_p99 = 550 ms; error_rate = 0.0 %; connection_budget = 41.0 connections; pool_checkout_timeouts = 0 timeouts |
+| `load_test_realistic_before_bcrypt_fix` | API latency/throughput on the production-like stack; DB pools within budget | ✅ 11/11 | requests_total = 1672 requests; load_generator_cpu_saturated = False; throughput = 28.2 req/s; latency_p50 = 13 ms; latency_p95 = 970 ms; latency_p99 = 3500 ms; error_rate = 0.0 %; connection_budget = 41.0 connections; pool_checkout_timeouts = 0 timeouts |
+| `load_test_stress` | API latency/throughput on the production-like stack; DB pools within budget | ✅ 11/11 | requests_total = 11929 requests; load_generator_cpu_saturated = False; throughput = 201.2 req/s; latency_p50 = 600 ms; latency_p95 = 1800 ms; latency_p99 = 2800 ms; error_rate = 0.0 %; connection_budget = 41.0 connections; pool_checkout_timeouts = 0 timeouts |
+| `pagination` | deep pages cost the same as the first page; no duplicates/skips; bad cursors -> 400 | ✅ 12/12 | api_first_page_median = 7.9 ms; api_deep_page_median = 8.9 ms; db_keyset_deep_page = 0.026 ms; db_offset_same_depth = 6.304 ms; rows_read_keyset = 21 rows; rows_read_offset = 49980 rows; keyset_speedup_vs_offset = 242.5 x; cursor_attacks_rejected = 9/9 |
+| `postgres_restart` | a database restart loses no jobs; stuck runs are recovered by the watchdog | ✅ 5/5 | jobs_lost = 0 jobs; jobs_recovered_by_watchdog = 0 jobs; all_done_after_restart_s = [7.1, 6.6, 0.0] s; worker_error_churn_per_s = [0.5, 0.5, 0.2] errors/s |
+| `ssrf_guard` | internal addresses are refused at creation and at send time; 0 requests reach them | ✅ 11/11 | api_rejections = 24/24; send_time_blocks = 4/4; dns_rebinding_case_tested = True; requests_reaching_internal_service = 0 requests |
+| `watchdog_recovery_default` | crashed worker's job is recovered and finished; a healthy long job runs exactly once | ✅ 14/14 | long_job_runs = 1 runs; recovery_seconds_each_trial = [40.6, 43.2, 43.2] s; recovery_seconds_median = 43.2 s; recovery_seconds_max = 43.2 s |
+| `watchdog_recovery_fast` | crashed worker's job is recovered and finished; a healthy long job runs exactly once | ✅ 14/14 | long_job_runs = 1 runs; recovery_seconds_each_trial = [4.7, 4.8, 4.3] s; recovery_seconds_median = 4.7 s; recovery_seconds_max = 4.8 s |

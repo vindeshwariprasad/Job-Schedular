@@ -1,0 +1,85 @@
+{
+  "experiment": "heartbeat",
+  "proves": "a long-running job keeps heartbeating, so it is never mistaken for dead",
+  "passed": true,
+  "checks_passed": 9,
+  "checks_total": 9,
+  "started_utc": "2026-12-10T19:35:57+00:00",
+  "duration_s": 14.6,
+  "git_commit": "d859411+uncommitted-app-changes",
+  "machine": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.4",
+    "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "docker": {
+      "version": "28.1.1",
+      "cpus": 16,
+      "memory_gb": 7.6
+    }
+  },
+  "settings": {
+    "job_seconds": 8,
+    "HEARTBEAT_INTERVAL": 1,
+    "HEARTBEAT_TIMEOUT": 3
+  },
+  "numbers": {
+    "heartbeats_during_job": {
+      "value": 8,
+      "unit": "beats",
+      "note": "8s job, 1s interval"
+    },
+    "max_heartbeat_age": {
+      "value": 0.9,
+      "unit": "s",
+      "note": "timeout is 3s"
+    }
+  },
+  "checks": [
+    {
+      "check": "job ran to SUCCESS",
+      "pass": true,
+      "info": "SUCCESS"
+    },
+    {
+      "check": "RUNNING row owned by exactly one worker",
+      "pass": true,
+      "info": "1"
+    },
+    {
+      "check": "heartbeat advanced repeatedly during the 8s job",
+      "pass": true,
+      "info": "8 distinct heartbeats"
+    },
+    {
+      "check": "heartbeat never older than the 3s timeout",
+      "pass": true,
+      "info": "max age 0.90s"
+    },
+    {
+      "check": "worker_heartbeat_active back to 0 after the job",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "no heartbeat write failures",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "target called exactly once",
+      "pass": true,
+      "info": "1"
+    },
+    {
+      "check": "worker log: heartbeat thread started",
+      "pass": true,
+      "info": ""
+    },
+    {
+      "check": "no tracebacks in any process log",
+      "pass": true,
+      "info": ""
+    }
+  ]
+}

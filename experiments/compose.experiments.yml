@@ -1,0 +1,42 @@
+# Experiment-only overlay on docker-compose.yml (used by experiments/lab.py).
+#
+# * API runs like production: gunicorn + uvicorn workers (2 processes) with
+#   multi-process Prometheus metrics (same command as docker-compose.prod.yml).
+# * Settings come from a temporary env file outside the repo (${EXP_ENV_FILE}
+#   is filled in by lab.py), so no secret is written into the repository.
+# * Only 127.0.0.1 ports are published, chosen at random by lab.py.
+services:
+  postgres:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  migrate:
+    env_file: !override
+      - ${EXP_ENV_FILE}
+  api:
+    command: gunicorn -c gunicorn_conf.py main:app
+    env_file: !override
+      - ${EXP_ENV_FILE}
+    environment:
+      SERVICE_NAME: api
+      WEB_CONCURRENCY: "2"
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
+    ports: !override
+      - "127.0.0.1:${EXP_API_PORT}:8000"
+  worker:
+    env_file: !override
+      - ${EXP_ENV_FILE}
+    environment:
+      SERVICE_NAME: worker
+    ports:
+      - "127.0.0.1:${EXP_WORKER_METRICS}:9101"
+  scheduler:
+    env_file: !override
+      - ${EXP_ENV_FILE}
+    environment:
+      SERVICE_NAME: scheduler
+    ports:
+      - "127.0.0.1:${EXP_SCHEDULER_METRICS}:9102"
+  frontend:
+    ports: !override
+      - "127.0.0.1:${EXP_FRONTEND_PORT}:80"

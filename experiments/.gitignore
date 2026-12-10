@@ -1,0 +1,3 @@
+# Process logs from experiment runs (large, regenerated every run)
+.logs/
+__pycache__/
