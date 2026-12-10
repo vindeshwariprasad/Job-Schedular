@@ -27,17 +27,28 @@ services:
       retries: 10
 
   # ─── Backend Services ───────────────────────
-  api:
+  # One-shot: applies migrations, then exits. Every service that touches the
+  # database waits for it to finish successfully, so none of them can start
+  # against missing tables (previously migrations ran inside the api command
+  # and the scheduler/worker could query before they finished).
+  migrate:
     build: .
-    command: >
-      sh -c "PYTHONPATH=/app alembic -c /alembic.ini upgrade head &&
-             cd /app && uvicorn main:app --host 0.0.0.0 --port 8000"
-    ports:
-      - "8000:8000"
+    command: sh -c "cd / && PYTHONPATH=/app alembic -c /alembic.ini upgrade head"
     env_file: .env.docker
     depends_on:
       postgres:
         condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    env_file: .env.docker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -46,8 +57,8 @@ services:
     command: python -m scheduler.main
     env_file: .env.docker
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -56,8 +67,8 @@ services:
     command: python -m worker.main
     env_file: .env.docker
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 

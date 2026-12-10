@@ -139,11 +139,7 @@ class TestWebhookDeliveryExecution:
         mock_response = MagicMock()
         mock_response.status_code = 200
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(return_value=mock_response)
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(return_value=mock_response)):
 
             from services.webhook_service import deliver_pending_webhooks
             count = deliver_pending_webhooks(db, fake_redis)
@@ -164,11 +160,7 @@ class TestWebhookDeliveryExecution:
         mock_response = MagicMock()
         mock_response.status_code = 500
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(return_value=mock_response)
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(return_value=mock_response)):
 
             from services.webhook_service import deliver_pending_webhooks
             deliver_pending_webhooks(db, fake_redis)
@@ -188,11 +180,7 @@ class TestWebhookDeliveryExecution:
         mock_response = MagicMock()
         mock_response.status_code = 404
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(return_value=mock_response)
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(return_value=mock_response)):
 
             from services.webhook_service import deliver_pending_webhooks
             deliver_pending_webhooks(db, fake_redis)
@@ -210,11 +198,7 @@ class TestWebhookDeliveryExecution:
         fake_redis = FakeRedis()
         import httpx as httpx_mod
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(side_effect=httpx_mod.ConnectError("Connection refused"))
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(side_effect=httpx_mod.ConnectError("Connection refused"))):
 
             from services.webhook_service import deliver_pending_webhooks
             deliver_pending_webhooks(db, fake_redis)
@@ -237,11 +221,7 @@ class TestWebhookDeliveryExecution:
         mock_response = MagicMock()
         mock_response.status_code = 500
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(return_value=mock_response)
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(return_value=mock_response)):
 
             from services.webhook_service import deliver_pending_webhooks
             deliver_pending_webhooks(db, fake_redis)
@@ -338,11 +318,7 @@ class TestWebhookRateLimitAndCircuit:
         mock_response = MagicMock()
         mock_response.status_code = 429
 
-        with patch("services.webhook_service.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__ = MagicMock(return_value=MagicMock(
-                post=MagicMock(return_value=mock_response)
-            ))
-            mock_client.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("services.webhook_service.safe_request", MagicMock(return_value=mock_response)):
 
             from services.webhook_service import deliver_pending_webhooks
             deliver_pending_webhooks(db, fake_redis)

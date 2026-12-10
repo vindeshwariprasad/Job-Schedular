@@ -6,13 +6,27 @@ import sys
 import time
 import uuid
 
-from config import BACKPRESSURE_CRITICAL_THRESHOLD, BACKPRESSURE_WARN_THRESHOLD, CANARY_INTERVAL_SECONDS
+from config import (
+    BACKPRESSURE_CRITICAL_THRESHOLD,
+    BACKPRESSURE_WARN_THRESHOLD,
+    CANARY_INTERVAL_SECONDS,
+    WATCHDOG_INTERVAL,
+    validate_heartbeat_config,
+)
 from constants import ALL_READY_QUEUES, QUEUE_READY_MEDIUM
 from db.session import SessionLocal
 from logging_config import get_logger
-from metrics.prometheus import scheduler_backpressure_active, scheduler_is_leader
+from metrics.prometheus import (
+    delayed_promoted_total,
+    scheduler_backpressure_active,
+    scheduler_cycles_throttled_total,
+    scheduler_is_leader,
+    scheduler_loop_errors_total,
+)
+from queues.delay_queue import promote_due, seconds_until_next_due
 from queues.redis_client import redis_client
 from scheduler.scheduler import recover_orphaned_executions, run_scheduler_once
+from scheduler.watchdog import recover_stale_running
 from services.dependency_service import sweep_blocked_executions
 from utils.feature_flags import is_feature_enabled
 
@@ -28,7 +42,40 @@ LEADER_KEY = "scheduler_leader"
 LEADER_TTL = 30  # seconds
 STANDBY_RETRY_INTERVAL = 5  # seconds
 
-INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
+# host:pid plus a random suffix: in containers the pid is often 1 and the
+# hostname can repeat after a restart, so host:pid alone could make a new
+# process look like the previous lock holder.
+INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+# Ownership-checked lock operations. Each runs atomically in Redis, so the
+# check ("is this lock mine?") and the action can't be split by another
+# instance acquiring the lock in between (the classic GET-then-SET/DEL race).
+_LOCK_ACQUIRE_LUA = """-- jobsched:lock_acquire
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+  return 1
+end
+if not current then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return 1
+end
+return 0
+"""
+
+_LOCK_RENEW_LUA = """-- jobsched:lock_renew
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('EXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+"""
+
+_LOCK_RELEASE_LUA = """-- jobsched:lock_release
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 SHUTDOWN = False
 
@@ -44,26 +91,36 @@ if sys.platform != "win32":
     signal.signal(signal.SIGTERM, handle_shutdown)
 
 
+def _lock_script(r, script: str) -> int:
+    return int(r.register_script(script)(keys=[LEADER_KEY], args=[INSTANCE_ID, LEADER_TTL], client=r))
+
+
 def _try_acquire_lock(redis=None):
-    """Attempt to acquire the scheduler leader lock. Returns True if acquired."""
+    """Take the leader lock if it is free - or already ours. Returns True if leader.
+
+    "Already ours" matters after a Redis outage: this instance stepped down
+    because it couldn't renew, but its lock may still be in Redis; it can
+    resume immediately instead of waiting out the TTL.
+    """
     r = redis or redis_client
-    result = r.set(LEADER_KEY, INSTANCE_ID, nx=True, ex=LEADER_TTL)
-    return result is not None and result is not False
+    return _lock_script(r, _LOCK_ACQUIRE_LUA) == 1
 
 
 def _renew_lock(redis=None):
-    """Renew the leader lock. Returns True if still leader."""
+    """Extend the lock only if this instance still owns it. Returns True if still leader.
+
+    (Previously SET ... XX, which only checked that *a* lock existed: if ours
+    had expired and another instance had taken over, renewing overwrote its
+    lock and both believed they were leader.)
+    """
     r = redis or redis_client
-    result = r.set(LEADER_KEY, INSTANCE_ID, xx=True, ex=LEADER_TTL)
-    return result is not None and result is not False
+    return _lock_script(r, _LOCK_RENEW_LUA) == 1
 
 
 def _release_lock(redis=None):
-    """Release the leader lock only if we still own it."""
+    """Release the leader lock only if we still own it (atomic check-and-delete)."""
     r = redis or redis_client
-    current = r.get(LEADER_KEY)
-    if current == INSTANCE_ID:
-        r.delete(LEADER_KEY)
+    if _lock_script(r, _LOCK_RELEASE_LUA) == 1:
         logger.info("Leader lock released")
 
 
@@ -122,6 +179,7 @@ def _inject_canary(redis) -> None:
 
 def start_scheduler(redis=None):
     r = redis or redis_client
+    validate_heartbeat_config()  # the watchdog's timeout must tolerate missed beats
 
     logger.info(
         "Scheduler instance %s starting, adaptive polling %0.1fs-%0.1fs",
@@ -133,6 +191,7 @@ def start_scheduler(redis=None):
         try:
             acquired = _try_acquire_lock(r)
         except Exception as e:
+            scheduler_loop_errors_total.labels(stage="acquire").inc()
             logger.error("Failed to acquire leader lock: %s", e)
             scheduler_is_leader.set(0)
             time.sleep(STANDBY_RETRY_INTERVAL)
@@ -150,12 +209,24 @@ def start_scheduler(redis=None):
 
         sleep_seconds = MIN_SLEEP
         last_recovery = time.monotonic()
+        last_watchdog = 0.0  # run on the first cycle: catches jobs orphaned during a failover
         last_canary = 0.0  # inject on first cycle
         backpressure_active = False
 
         while not SHUTDOWN:
-            # Renew lock at the start of every iteration
-            if not _renew_lock(r):
+            # Renew lock at the start of every iteration.
+            # If Redis errors we cannot prove we still hold the lock, so step
+            # down rather than keep scheduling: another instance may take over
+            # once the TTL expires, and two leaders would double-schedule jobs.
+            # Standby then retries acquisition every STANDBY_RETRY_INTERVAL.
+            try:
+                still_leader = _renew_lock(r)
+            except Exception as e:
+                scheduler_loop_errors_total.labels(stage="renew").inc()
+                logger.error("Could not renew leader lock (%s); stepping down to standby", e)
+                scheduler_is_leader.set(0)
+                break
+            if not still_leader:
                 logger.warning("Lost leader lock, returning to standby")
                 scheduler_is_leader.set(0)
                 break
@@ -167,29 +238,61 @@ def start_scheduler(redis=None):
                     _inject_canary(r)
                 last_canary = now_mono
 
-            # --- Backpressure gate ---
+            # --- Backpressure gate: holds back NEW work only ---
+            # Maintenance below (delayed retries, watchdog, orphan recovery,
+            # BLOCKED sweep, webhooks) keeps running: it moves work that was
+            # already accepted, and it matters most when the system is
+            # overloaded (e.g. workers crashing is what grows the queue).
+            throttle_sleep: float | None = None
             if is_feature_enabled("BACKPRESSURE_ENABLED", r):
-                bp_active, bp_sleep = _check_backpressure(r, backpressure_active)
+                try:
+                    bp_active, bp_sleep = _check_backpressure(r, backpressure_active)
+                except Exception as e:
+                    # Can't read queue depth: Redis is unhealthy, so enqueueing
+                    # would fail too. Skip this cycle; the next lock renewal
+                    # decides whether we remain leader.
+                    scheduler_loop_errors_total.labels(stage="backpressure").inc()
+                    logger.error("Backpressure check failed (%s); skipping cycle", e)
+                    time.sleep(STANDBY_RETRY_INTERVAL)
+                    continue
                 backpressure_active = bp_active
                 if bp_active:
-                    time.sleep(bp_sleep)
-                    continue
+                    throttle_sleep = bp_sleep
             elif backpressure_active:
                 backpressure_active = False
                 scheduler_backpressure_active.set(0)
 
             db = SessionLocal()
+            cycle_ok = False
             try:
-                processed = run_scheduler_once(db)
-
-                # Adaptive backoff: busy -> poll fast, idle -> slow down
-                if processed > 0:
-                    sleep_seconds = MIN_SLEEP
+                if throttle_sleep is not None:
+                    # Due schedules stay due; they are picked up once the queue drains.
+                    scheduler_cycles_throttled_total.inc()
+                    sleep_seconds = throttle_sleep
                 else:
-                    sleep_seconds = min(sleep_seconds * BACKOFF_MULTIPLIER, MAX_SLEEP)
+                    processed = run_scheduler_once(db)
+
+                    # Adaptive backoff: busy -> poll fast, idle -> slow down
+                    if processed > 0:
+                        sleep_seconds = MIN_SLEEP
+                    else:
+                        sleep_seconds = min(sleep_seconds * BACKOFF_MULTIPLIER, MAX_SLEEP)
+
+                # Delayed retries whose wait is over become runnable (atomic, Redis clock).
+                promoted = promote_due(r)
+                if promoted:
+                    delayed_promoted_total.inc(promoted)
+                    if throttle_sleep is None:
+                        sleep_seconds = MIN_SLEEP  # work just became available
+
+                now = time.monotonic()
+
+                # Heartbeat watchdog: recover RUNNING jobs whose worker died
+                if now - last_watchdog >= WATCHDOG_INTERVAL:
+                    recover_stale_running(db, r)
+                    last_watchdog = now
 
                 # Periodic recovery + BLOCKED sweep + webhooks (leader only)
-                now = time.monotonic()
                 if now - last_recovery >= RECOVERY_INTERVAL:
                     recover_orphaned_executions(db)
                     sweep_blocked_executions(db, r)
@@ -201,6 +304,7 @@ def start_scheduler(redis=None):
                         deliver_pending_webhooks(db, r)
                         cleanup_old_deliveries(db)
                     last_recovery = now
+                cycle_ok = True
 
             except Exception as e:
                 logger.error("Scheduler error: %s", e, exc_info=True)
@@ -209,9 +313,33 @@ def start_scheduler(redis=None):
             finally:
                 db.close()
 
-            time.sleep(sleep_seconds)
+            if cycle_ok:
+                # Idle backoff (or a backpressure pause) can be long; never
+                # oversleep the next watchdog run, the next recovery/webhook
+                # pass, or the next delayed retry falling due.
+                now = time.monotonic()
+                wake_in = min(
+                    sleep_seconds,
+                    last_watchdog + WATCHDOG_INTERVAL - now,
+                    last_recovery + RECOVERY_INTERVAL - now,
+                )
+                try:
+                    until_due = seconds_until_next_due(r)
+                except Exception as e:  # Redis hiccup: just use the normal backoff
+                    logger.debug("Could not read next delayed due time: %s", e)
+                    until_due = None
+                if until_due is not None:
+                    wake_in = min(wake_in, until_due)
+                time.sleep(max(MIN_SLEEP, wake_in))
+            else:
+                time.sleep(sleep_seconds)  # error backoff unchanged (no tight loop on DB outages)
 
-    # Shutdown: release lock if we hold it
-    _release_lock(r)
+    # Shutdown: release lock if we hold it. If Redis is unavailable the lock
+    # simply expires after LEADER_TTL and a standby takes over.
+    try:
+        _release_lock(r)
+    except Exception as e:
+        scheduler_loop_errors_total.labels(stage="release").inc()
+        logger.warning("Could not release leader lock on shutdown (%s); it will expire in %ds", e, LEADER_TTL)
     scheduler_is_leader.set(0)
     logger.info("Scheduler shut down cleanly")

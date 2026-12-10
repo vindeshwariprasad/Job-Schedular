@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import ErrorBoundary from "../../components/ErrorBoundary";
 
 function ThrowError() {
@@ -53,7 +53,7 @@ describe("ErrorBoundary", () => {
     expect(screen.getByText("Something went wrong")).toBeInTheDocument();
 
     shouldThrow = false;
-    const user = userEvent.setup();
+    const user = setupUser();
     await user.click(screen.getByText("Try again"));
 
     expect(screen.getByText("Recovered")).toBeInTheDocument();

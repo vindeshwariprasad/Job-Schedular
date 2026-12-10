@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import DeleteJobDialog from "../../components/DeleteJobDialog";
 
@@ -62,7 +62,7 @@ describe("DeleteJobDialog", () => {
 
   it("calls onCancel when Cancel is clicked", async () => {
     const onCancel = vi.fn();
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDialog({ onCancel });
 
     await user.click(screen.getByText("Cancel"));
@@ -71,7 +71,7 @@ describe("DeleteJobDialog", () => {
 
   it("calls onConfirm with cascade=false by default", async () => {
     const onConfirm = vi.fn();
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDialog({ onConfirm });
 
     await user.click(screen.getByText("Delete"));

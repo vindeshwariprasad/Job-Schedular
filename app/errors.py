@@ -61,6 +61,9 @@ class ErrorCode(StrEnum):
     UNKNOWN_FEATURE_FLAG = "UNKNOWN_FEATURE_FLAG"
     CANNOT_CHANGE_OWN_ROLE = "CANNOT_CHANGE_OWN_ROLE"
 
+    # ── Pagination ────────────────────────────
+    INVALID_CURSOR = "INVALID_CURSOR"
+
     # ── Rate Limiting / Infrastructure ────────
     RATE_LIMITED = "RATE_LIMITED"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
@@ -94,6 +97,7 @@ _DEFAULT_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.EXECUTION_FORBIDDEN: "Not authorized to view this execution",
     ErrorCode.UNKNOWN_FEATURE_FLAG: "Unknown feature flag",
     ErrorCode.CANNOT_CHANGE_OWN_ROLE: "Cannot change your own role",
+    ErrorCode.INVALID_CURSOR: "Invalid pagination cursor",
     ErrorCode.RATE_LIMITED: "Too many requests. Please try again later.",
     ErrorCode.SERVICE_UNAVAILABLE: "Rate limiting service temporarily unavailable.",
     ErrorCode.INTERNAL_ERROR: "Internal server error",
@@ -105,6 +109,7 @@ def api_error(
     *,
     status_code: int,
     message: str | None = None,
+    extra: dict[str, object] | None = None,
 ) -> HTTPException:
     """Build an :class:`HTTPException` with a structured error body.
 
@@ -117,11 +122,11 @@ def api_error(
     message:
         Optional human-readable override. Falls back to the default
         message for *code*.
+    extra:
+        Optional additional fields for the body (e.g. which cron field is
+        invalid). They cannot override ``error_code`` or ``message``.
     """
-    return HTTPException(
-        status_code=status_code,
-        detail={
-            "error_code": str(code),
-            "message": message or _DEFAULT_MESSAGES.get(code, str(code)),
-        },
-    )
+    detail: dict[str, object] = dict(extra or {})
+    detail["error_code"] = str(code)
+    detail["message"] = message or _DEFAULT_MESSAGES.get(code, str(code))
+    return HTTPException(status_code=status_code, detail=detail)

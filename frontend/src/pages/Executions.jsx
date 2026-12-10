@@ -1,10 +1,11 @@
 import React, { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { getExecutions } from "../api/executions";
 import { useExecutionWebSocket } from "../hooks/useExecutionWebSocket";
+import { useCursorPagination } from "../hooks/useCursorPagination";
 import ExecutionTable from "../components/ExecutionTable";
 import WebSocketStatus from "../components/WebSocketStatus";
-import Pagination from "../components/Pagination";
+import CursorPagination from "../components/CursorPagination";
 
 const STATUSES = ["ALL", "PENDING", "RUNNING", "SUCCESS", "FAILED"];
 const PAGE_SIZE = 20;
@@ -30,7 +31,8 @@ function SkeletonTable() {
 export default function Executions() {
   const wsStatus = useExecutionWebSocket();
   const [status, setStatus] = useState("ALL");
-  const [page, setPage] = useState(1);
+  // Changing the status filter restarts from the first page.
+  const pagination = useCursorPagination(status);
 
   const statusParam = status === "ALL" ? null : status;
 
@@ -38,17 +40,15 @@ export default function Executions() {
   // Fall back to 30s polling when disconnected.
   const refetchInterval = wsStatus === "connected" ? false : 30000;
 
-  const { data: executions, isLoading } = useQuery({
-    queryKey: ["executions", status, page],
-    queryFn: () => getExecutions(statusParam, page, PAGE_SIZE),
+  const { cursor, direction } = pagination;
+  const { data: executions, isLoading, isFetching } = useQuery({
+    queryKey: ["executions", status, cursor, direction],
+    queryFn: () => getExecutions(statusParam, { cursor, direction, size: PAGE_SIZE }),
     refetchInterval,
+    placeholderData: keepPreviousData,
   });
 
-  // Reset to page 1 when filter changes
-  const handleStatusChange = (e) => {
-    setStatus(e.target.value);
-    setPage(1);
-  };
+  const handleStatusChange = (e) => setStatus(e.target.value);
 
   return (
     <div className="space-y-6">
@@ -76,12 +76,7 @@ export default function Executions() {
       ) : (
         <>
           <ExecutionTable executions={executions?.items} />
-          <Pagination
-            page={page}
-            size={PAGE_SIZE}
-            total={executions?.total ?? 0}
-            onPageChange={setPage}
-          />
+          <CursorPagination page={executions} pagination={pagination} isFetching={isFetching} />
         </>
       )}
     </div>

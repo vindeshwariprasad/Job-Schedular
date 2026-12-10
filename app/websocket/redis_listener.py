@@ -17,6 +17,8 @@ async def listen_to_execution_updates():
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/1")
 
     while True:
+        r = None
+        pubsub = None
         try:
             r = aioredis.from_url(redis_url, decode_responses=True)
             pubsub = r.pubsub()
@@ -39,4 +41,21 @@ async def listen_to_execution_updates():
 
         except Exception as e:
             logger.error("Redis pub/sub connection error: %s — reconnecting in 5s", e)
+            await _close_quietly(pubsub, r)
             await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            # App shutdown: release the subscription and connection.
+            await _close_quietly(pubsub, r)
+            raise
+
+
+async def _close_quietly(pubsub, client) -> None:
+    """Release a broken subscription before reconnecting (avoids leaking a
+    Redis connection on every reconnect)."""
+    for resource in (pubsub, client):
+        if resource is None:
+            continue
+        try:
+            await resource.aclose()
+        except Exception as e:  # already broken; nothing more to do
+            logger.debug("Ignoring error while closing Redis pub/sub resource: %s", e)

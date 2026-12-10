@@ -118,6 +118,15 @@ class FakeRedis:
                 removed += 1
         return removed
 
+    def rpoplpush(self, src, dst):
+        """Non-blocking: move the tail of src to the head of dst, or None."""
+        src_list = self._lists.get(src, [])
+        if not src_list:
+            return None
+        item = src_list.pop()
+        self._lists.setdefault(dst, []).insert(0, item)
+        return item
+
     def brpoplpush(self, src, dst, timeout=0):
         src_list = self._lists.get(src, [])
         if not src_list:
@@ -203,6 +212,68 @@ class FakeRedis:
     def zcard(self, key):
         return len(self._sorted_sets.get(key, {}))
 
+    def zrange(self, key, start, stop, withscores=False):
+        items = sorted(self._sorted_sets.get(key, {}).items(), key=lambda kv: (kv[1], kv[0]))
+        items = items[start:] if stop == -1 else items[start:stop + 1]
+        return items if withscores else [m for m, _ in items]
+
+    def zscore(self, key, member):
+        return self._sorted_sets.get(key, {}).get(member)
+
+    def zrem(self, key, *members):
+        ss = self._sorted_sets.get(key, {})
+        return sum(1 for m in members if ss.pop(m, None) is not None)
+
+    # --- Lua scripts (queues/delay_queue.py) ---
+    # Python stand-ins for the delay-queue scripts, recognised by their
+    # marker comment. The real Lua is exercised against real Redis in the
+    # integration tests. `self.now` is the fake Redis clock (TIME).
+    now: float | None = None
+
+    def _clock(self):
+        import time as _time
+
+        return self.now if self.now is not None else _time.time()
+
+    def register_script(self, script):
+        fake = self
+
+        def run(keys=(), args=(), client=None):
+            if "jobsched:schedule" in script:
+                due = fake._clock() + float(args[1])
+                fake.zadd(keys[0], {args[0]: due})
+                return str(due)
+            if "jobsched:promote" in script:
+                now, limit = fake._clock(), int(args[0])
+                due = [m for m, s in fake.zrange(keys[0], 0, -1, withscores=True) if s <= now][:limit]
+                for member in due:
+                    fake.zrem(keys[0], member)
+                    fake.lpush(keys[1], member)
+                return len(due)
+            if "jobsched:lock_acquire" in script:
+                key, me, ttl = keys[0], args[0], int(args[1])
+                current = fake.get(key)
+                if current in (None, me):
+                    fake.set(key, me, ex=ttl)
+                    return 1
+                return 0
+            if "jobsched:lock_renew" in script:
+                if fake.get(keys[0]) == args[0]:
+                    fake.expire(keys[0], int(args[1]))
+                    return 1
+                return 0
+            if "jobsched:lock_release" in script:
+                if fake.get(keys[0]) == args[0]:
+                    return fake.delete(keys[0])
+                return 0
+            if "jobsched:next_due" in script:
+                scores = [fake.zrange(k, 0, 0, withscores=True) for k in keys]
+                firsts = [s[0][1] for s in scores if s]
+                return "-1" if not firsts else str(max(0.0, min(firsts) - fake._clock()))
+            raise NotImplementedError(script[:40])
+
+        return run
+
     def expire(self, key, seconds):
         self._expiry[key] = seconds
         return True
@@ -251,6 +322,21 @@ class FakePipeline:
 @pytest.fixture
 def fake_redis():
     return FakeRedis()
+
+
+def make_delayed_due(fake: "FakeRedis") -> int:
+    """Advance the fake Redis clock past every delayed job and promote them.
+
+    Retries now wait in the delayed sorted sets instead of being pushed to a
+    ready queue straight away; tests that care about *where* a retried job
+    lands call this, then inspect the ready queues as before.
+    """
+    import time as _time
+
+    from queues.delay_queue import promote_due
+
+    fake.now = _time.time() + 10**6
+    return promote_due(fake)
 
 
 # ------------------------------------

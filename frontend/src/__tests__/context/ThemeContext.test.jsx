@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { ThemeProvider, useTheme } from "../../context/ThemeContext";
 
 function ThemeConsumer() {
@@ -39,7 +39,7 @@ describe("ThemeContext", () => {
   });
 
   it("toggles theme from light to dark", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     render(
       <ThemeProvider>
         <ThemeConsumer />
@@ -55,7 +55,7 @@ describe("ThemeContext", () => {
 
   it("toggles theme from dark to light", async () => {
     localStorage.setItem("theme", "dark");
-    const user = userEvent.setup();
+    const user = setupUser();
     render(
       <ThemeProvider>
         <ThemeConsumer />

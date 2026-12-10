@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import JobTable from "../../components/JobTable";
 
@@ -59,7 +59,7 @@ describe("JobTable", () => {
   });
 
   it("navigates to job detail on row click", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderTable();
 
     await user.click(screen.getByText("API Health"));

@@ -48,17 +48,46 @@ services:
         max-file: "3"
 
   # ─── Backend Services ───────────────────────
-  api:
+  # Postgres connection budget (max_connections defaults to 100):
+  #   api        2 gunicorn workers x (5 pool + 5 overflow) = 20
+  #   worker     (MAX_WORKERS 10 + 2) pool + 5 overflow      = 17
+  #   scheduler  2 pool + 2 overflow                          =  4
+  #   total                                                   = 41  (leaves room for
+  #   migrations, psql sessions and scaling workers to 2 replicas)
+  # Override per service with DB_POOL_SIZE / DB_MAX_OVERFLOW / DB_POOL_TIMEOUT.
+  # Alert rules for pool saturation: monitoring/alerts.yml
+
+  # One-shot: applies migrations, then exits. api/scheduler/worker wait for
+  # it to finish successfully, so nothing starts against missing tables, and
+  # scaling the api to several replicas never runs migrations concurrently.
+  migrate:
     build: .
-    command: >
-      sh -c "PYTHONPATH=/app alembic -c /alembic.ini upgrade head &&
-             cd /app && uvicorn main:app --host 0.0.0.0 --port 8000 --workers 2"
-    expose:
-      - "8000"
+    command: sh -c "cd / && PYTHONPATH=/app alembic -c /alembic.ini upgrade head"
     env_file: .env.prod
     depends_on:
       postgres:
         condition: service_healthy
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api:
+    build: .
+    command: gunicorn -c gunicorn_conf.py main:app
+    expose:
+      - "8000"
+    env_file: .env.prod
+    environment:
+      SERVICE_NAME: api
+      WEB_CONCURRENCY: "2"
+      # Aggregate /metrics across gunicorn workers (cleared on each start)
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     restart: unless-stopped
@@ -77,9 +106,13 @@ services:
     build: .
     command: python -m scheduler.main
     env_file: .env.prod
+    environment:
+      SERVICE_NAME: scheduler
+    expose:
+      - "9102"  # Prometheus metrics
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     restart: unless-stopped
@@ -98,9 +131,13 @@ services:
     build: .
     command: python -m worker.main
     env_file: .env.prod
+    environment:
+      SERVICE_NAME: worker
+    expose:
+      - "9101"  # Prometheus metrics
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     restart: unless-stopped

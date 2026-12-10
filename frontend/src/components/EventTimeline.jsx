@@ -47,6 +47,21 @@ const eventConfig = {
     text: "text-teal-700 dark:text-teal-300",
     label: "Replayed",
   },
+  RECOVERED: {
+    dot: "bg-amber-500",
+    text: "text-amber-700 dark:text-amber-300",
+    label: "Recovered (worker lost)",
+  },
+  WEBHOOK_SENT: {
+    dot: "bg-emerald-400",
+    text: "text-emerald-700 dark:text-emerald-300",
+    label: "Webhook delivered",
+  },
+  WEBHOOK_FAILED: {
+    dot: "bg-rose-400",
+    text: "text-rose-700 dark:text-rose-300",
+    label: "Webhook failed",
+  },
 };
 
 const defaultConfig = {

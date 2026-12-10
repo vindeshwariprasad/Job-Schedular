@@ -28,16 +28,17 @@ class TestRecoverOrphanedExecutions:
         db.commit()
         return job
 
-    def test_recovers_stuck_running(self, db, fake_redis):
-        """RUNNING executions older than VISIBILITY_TIMEOUT should be reset to PENDING."""
+    def test_long_running_job_is_left_alone(self, db, fake_redis):
+        """Regression: a healthy job RUNNING for 60s (> VISIBILITY_TIMEOUT) used to be
+        re-queued here and run twice. RUNNING jobs are now only recovered by the
+        heartbeat watchdog, based on proof of life, never by age."""
         job = self._create_job(db)
-        cutoff = datetime.now(UTC) - timedelta(seconds=60)
         execution = Execution(
             job_id=job.id,
-            execution_id="stuck-running-001",
+            execution_id="long-running-001",
             status=ExecutionStatus.RUNNING,
             attempt=1,
-            started_at=cutoff,
+            started_at=datetime.now(UTC) - timedelta(seconds=60),
         )
         db.add(execution)
         db.commit()
@@ -48,8 +49,9 @@ class TestRecoverOrphanedExecutions:
             recover_orphaned_executions(db)
 
         db.refresh(execution)
-        assert execution.status == ExecutionStatus.PENDING
-        assert fake_redis.llen("queue:ready:medium") == 1
+        assert execution.status == ExecutionStatus.RUNNING
+        assert execution.attempt == 1
+        assert fake_redis.llen("queue:ready:medium") == 0
 
     def test_does_not_recover_recent_running(self, db, fake_redis):
         """Recently started RUNNING executions should not be recovered."""

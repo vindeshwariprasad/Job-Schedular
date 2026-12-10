@@ -9,6 +9,8 @@ export const useCreateJob = () => {
     onSuccess: () => {
       toast.success("Job created successfully!");
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      // New job must be selectable as a dependency right away.
+      queryClient.invalidateQueries({ queryKey: ["job-search"] });
     },
     onError: (err) => {
       const detail = err.response?.data?.detail;
@@ -30,6 +32,7 @@ export const useDeleteJob = () => {
     onSuccess: () => {
       toast.success("Job deleted");
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      queryClient.invalidateQueries({ queryKey: ["job-search"] });
     },
     onError: (err) => {
       const detail = err.response?.data?.detail;

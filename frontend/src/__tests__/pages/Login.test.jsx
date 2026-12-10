@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser as sharedSetupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { AuthProvider } from "../../context/AuthContext";
 import { ThemeProvider } from "../../context/ThemeContext";
@@ -16,6 +16,16 @@ vi.mock("../../api/auth", () => ({
 }));
 
 import * as authApi from "../../api/auth";
+
+// Fast setup (see ../user.js). Submit tests fill fields with one paste (same
+// input/onChange path); one test still types real keystrokes so keyboard
+// input stays covered.
+const setupUser = () => sharedSetupUser({ delay: null });
+
+async function fill(user, placeholder, value) {
+  await user.click(screen.getByPlaceholderText(placeholder));
+  await user.paste(value);
+}
 
 function renderLogin() {
   return render(
@@ -57,16 +67,16 @@ describe("Login Page", () => {
   });
 
   it("allows typing in username and password fields", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderLogin();
 
     const usernameInput = screen.getByPlaceholderText("Enter your username");
     const passwordInput = screen.getByPlaceholderText("Enter your password");
 
-    await user.type(usernameInput, "testuser");
-    await user.type(passwordInput, "password123");
+    await user.type(usernameInput, "tester"); // real keystrokes
+    await fill(user, "Enter your password", "password123");
 
-    expect(usernameInput).toHaveValue("testuser");
+    expect(usernameInput).toHaveValue("tester");
     expect(passwordInput).toHaveValue("password123");
   });
 
@@ -76,11 +86,11 @@ describe("Login Page", () => {
       user: { username: "testuser" },
     });
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderLogin();
 
-    await user.type(screen.getByPlaceholderText("Enter your username"), "testuser");
-    await user.type(screen.getByPlaceholderText("Enter your password"), "pass123");
+    await fill(user, "Enter your username", "testuser");
+    await fill(user, "Enter your password", "pass123");
     await user.click(screen.getByText("Sign In"));
 
     await waitFor(() => {
@@ -91,11 +101,11 @@ describe("Login Page", () => {
   it("shows Signing in... while submitting", async () => {
     authApi.login.mockImplementation(() => new Promise(() => {})); // Never resolves
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderLogin();
 
-    await user.type(screen.getByPlaceholderText("Enter your username"), "test");
-    await user.type(screen.getByPlaceholderText("Enter your password"), "pass");
+    await fill(user, "Enter your username", "test");
+    await fill(user, "Enter your password", "pass");
     await user.click(screen.getByText("Sign In"));
 
     await waitFor(() => {
@@ -106,11 +116,11 @@ describe("Login Page", () => {
   it("disables button while submitting", async () => {
     authApi.login.mockImplementation(() => new Promise(() => {}));
 
-    const user = userEvent.setup();
+    const user = setupUser();
     renderLogin();
 
-    await user.type(screen.getByPlaceholderText("Enter your username"), "test");
-    await user.type(screen.getByPlaceholderText("Enter your password"), "pass");
+    await fill(user, "Enter your username", "test");
+    await fill(user, "Enter your password", "pass");
     await user.click(screen.getByText("Sign In"));
 
     await waitFor(() => {

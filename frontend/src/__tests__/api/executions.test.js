@@ -20,13 +20,13 @@ describe("Executions API", () => {
     getExecutions = mod.getExecutions;
   });
 
-  it("getExecutions calls with status filter", async () => {
-    api.get.mockResolvedValue({ data: { items: [], total: 0 } });
+  it("getExecutions sends status filter with cursor", async () => {
+    api.get.mockResolvedValue({ data: { items: [] } });
 
-    await getExecutions("FAILED", 1, 20);
+    await getExecutions("FAILED", { cursor: "c1", direction: "next", size: 20 });
 
     expect(api.get).toHaveBeenCalledWith("/admin/dlq/executions", {
-      params: { page: 1, size: 20, status: "FAILED" },
+      params: { size: 20, cursor: "c1", direction: "next", status: "FAILED" },
     });
   });
 
@@ -36,17 +36,17 @@ describe("Executions API", () => {
     await getExecutions(null);
 
     expect(api.get).toHaveBeenCalledWith("/admin/dlq/executions", {
-      params: { page: 1, size: 20 },
+      params: { size: 20 },
     });
   });
 
-  it("getExecutions uses default pagination", async () => {
+  it("getExecutions first page (used by the dashboard) sends no cursor", async () => {
     api.get.mockResolvedValue({ data: { items: [] } });
 
     await getExecutions("PENDING");
 
     expect(api.get).toHaveBeenCalledWith("/admin/dlq/executions", {
-      params: { page: 1, size: 20, status: "PENDING" },
+      params: { size: 20, status: "PENDING" },
     });
   });
 });

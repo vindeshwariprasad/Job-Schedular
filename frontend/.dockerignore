@@ -1,0 +1,10 @@
+# The Dockerfile runs `npm ci` inside the image; copying the host's
+# node_modules over it (COPY . .) would replace Linux binaries with
+# host (e.g. Windows) ones and can break the build.
+node_modules/
+dist/
+coverage/
+
+# Never send env files into the build context.
+.env
+.env.*

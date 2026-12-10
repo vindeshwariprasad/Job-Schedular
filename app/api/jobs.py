@@ -22,8 +22,10 @@ from services.idempotency_service import (
     store_idempotency_response,
     validate_idempotency_key,
 )
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.pagination import CursorParams, cursor_params, paginate
+from utils.sql import LIKE_ESCAPE_CHAR, escape_like
 
 logger = get_logger("api.jobs")
 
@@ -174,35 +176,33 @@ async def _detect_cycle_async(
 @router.get(
     "",
     summary="List jobs",
-    description="Return a paginated list of the current user's jobs with dependency info.",
+    description=(
+        "Return the current user's jobs with dependency info, newest first, using cursor "
+        "pagination (pass `next_cursor` / `prev_cursor` back as `cursor`). "
+        "Optional filters: `q` (case-insensitive name search) and `is_active`."
+    ),
 )
 async def list_jobs(
-    page: int = Query(1, ge=1),
-    size: int = Query(20, ge=1, le=100),
+    page_params: CursorParams = Depends(cursor_params(default_size=20)),
+    q: str | None = Query(None, min_length=1, max_length=100, description="Name contains (case-insensitive)"),
+    is_active: bool | None = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    count_result = await db.execute(
-        select(func.count(Job.id)).where(Job.user_id == current_user.id)
-    )
-    total = count_result.scalar()
+    filters = [Job.user_id == current_user.id]
+    if q is not None and q.strip():
+        filters.append(Job.name.ilike(f"%{escape_like(q.strip())}%", escape=LIKE_ESCAPE_CHAR))
+    if is_active is not None:
+        filters.append(Job.is_active.is_(is_active))
 
-    result = await db.execute(
-        select(Job)
-        .where(Job.user_id == current_user.id)
-        .order_by(Job.id.desc())
-        .offset((page - 1) * size)
-        .limit(size)
-    )
-    items = result.scalars().all()
+    page = await paginate(db, select(Job).where(*filters), Job.id, resource="jobs", params=page_params)
 
     # Batch-load dependencies to avoid N+1 (Issue 3)
-    job_ids = [j.id for j in items]
+    job_ids = [j.id for j in page.items]
     deps_map = await _load_dependencies_for_jobs(db, job_ids)
 
-    enriched = [_enrich_job_response(job, deps_map.get(job.id, [])) for job in items]
-
-    return {"items": enriched, "total": total, "page": page, "size": size}
+    enriched = [_enrich_job_response(job, deps_map.get(job.id, [])) for job in page.items]
+    return page.to_dict(enriched)
 
 
 @router.post(
@@ -500,12 +500,11 @@ async def delete_job(
 @router.get(
     "/{job_id}/webhook-deliveries",
     summary="List webhook deliveries",
-    description="Return paginated webhook delivery history for a job.",
+    description="Return webhook delivery history for a job, newest first (cursor pagination).",
 )
 async def list_webhook_deliveries(
     job_id: int,
-    page: int = Query(1, ge=1),
-    size: int = Query(20, ge=1, le=100),
+    page_params: CursorParams = Depends(cursor_params(default_size=20)),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -520,22 +519,13 @@ async def list_webhook_deliveries(
     if job.user_id != current_user.id and current_user.role != "ADMIN":
         raise api_error(ErrorCode.JOB_FORBIDDEN, status_code=403)
 
-    # Count total
-    count_result = await db.execute(
-        select(func.count(WebhookDelivery.id)).where(WebhookDelivery.job_id == job_id)
+    page = await paginate(
+        db,
+        select(WebhookDelivery).where(WebhookDelivery.job_id == job_id),
+        WebhookDelivery.id,
+        resource="webhook-deliveries",
+        params=page_params,
     )
-    total = count_result.scalar() or 0
-
-    # Paginated query
-    offset = (page - 1) * size
-    result = await db.execute(
-        select(WebhookDelivery)
-        .where(WebhookDelivery.job_id == job_id)
-        .order_by(WebhookDelivery.created_at.desc())
-        .offset(offset)
-        .limit(size)
-    )
-    deliveries = result.scalars().all()
 
     items = [
         {
@@ -550,7 +540,7 @@ async def list_webhook_deliveries(
             "created_at": d.created_at.isoformat() if d.created_at else None,
             "delivered_at": d.delivered_at.isoformat() if d.delivered_at else None,
         }
-        for d in deliveries
+        for d in page.items
     ]
 
-    return {"items": items, "total": total, "page": page, "size": size}
+    return page.to_dict(items)

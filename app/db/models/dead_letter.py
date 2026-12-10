@@ -1,5 +1,5 @@
 from db.base import Base
-from sqlalchemy import JSON, Column, DateTime, Integer, String
+from sqlalchemy import JSON, Column, DateTime, Index, Integer, String
 from sqlalchemy.sql import func
 
 
@@ -14,3 +14,8 @@ class DeadLetterJob(Base):
     error = Column(String)
 
     failed_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        # Cursor pagination of the DLQ for a user's jobs
+        Index("ix_dead_letter_jobs_job_id_id", "job_id", "id"),
+    )

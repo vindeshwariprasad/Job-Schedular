@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import DLQTable from "../../components/DLQTable";
 import { mockDLQEntries } from "../test-utils";
@@ -68,7 +68,7 @@ describe("DLQTable", () => {
   });
 
   it("opens confirm modal on Replay click", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDLQTable();
 
     await user.click(screen.getAllByText("Replay")[0]);
@@ -79,7 +79,7 @@ describe("DLQTable", () => {
 
   it("replays execution on confirm", async () => {
     api.post.mockResolvedValue({ data: { status: "replayed" } });
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDLQTable();
 
     // Open confirm modal
@@ -95,7 +95,7 @@ describe("DLQTable", () => {
 
   it("shows Replayed badge after successful replay", async () => {
     api.post.mockResolvedValue({ data: { status: "replayed" } });
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDLQTable();
 
     await user.click(screen.getAllByText("Replay")[0]);
@@ -109,7 +109,7 @@ describe("DLQTable", () => {
   });
 
   it("closes modal on cancel", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderDLQTable();
 
     await user.click(screen.getAllByText("Replay")[0]);

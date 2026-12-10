@@ -1,5 +1,5 @@
 from db.base import Base
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.sql import func
 
 
@@ -19,3 +19,8 @@ class Job(Base):
     webhook_url = Column(String(2048), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        # Cursor pagination of a user's jobs: WHERE user_id = ? AND id < ? ORDER BY id DESC
+        Index("ix_jobs_user_id_id", "user_id", "id"),
+    )

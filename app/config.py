@@ -45,5 +45,39 @@ WEBHOOK_MAX_RETRIES: int = int(os.getenv("WEBHOOK_MAX_RETRIES", 5))
 WEBHOOK_RATE_LIMIT_PER_MIN: int = int(os.getenv("WEBHOOK_RATE_LIMIT_PER_MIN", 30))
 WEBHOOK_MAX_AGE_HOURS: int = int(os.getenv("WEBHOOK_MAX_AGE_HOURS", 6))
 
+# Outbound HTTP (job api_call URLs and webhooks). Private/internal addresses
+# are always blocked (SSRF). Comma-separated exceptions for deliberate
+# internal targets: exact hostnames ("billing.svc") and/or CIDRs ("10.1.0.0/16").
+# Empty by default.
+OUTBOUND_ALLOWED_HOSTS: str = os.getenv("OUTBOUND_ALLOWED_HOSTS", "")
+
+# Largest job result stored per execution (and sent in webhooks), in bytes.
+# Bigger results are kept as a truncated preview.
+RESULT_MAX_BYTES: int = int(os.getenv("RESULT_MAX_BYTES", 16384))
+
 # RBAC
 ADMIN_EMAIL: str | None = os.getenv("ADMIN_EMAIL")
+
+# Worker liveness: running jobs are heartbeated every HEARTBEAT_INTERVAL
+# seconds; a RUNNING job whose heartbeat is older than HEARTBEAT_TIMEOUT is
+# considered orphaned (its worker crashed or lost the database).
+HEARTBEAT_INTERVAL: float = float(os.getenv("HEARTBEAT_INTERVAL", 10))
+HEARTBEAT_TIMEOUT: float = float(os.getenv("HEARTBEAT_TIMEOUT", 30))
+# How often the scheduler leader looks for orphaned RUNNING jobs.
+WATCHDOG_INTERVAL: float = float(os.getenv("WATCHDOG_INTERVAL", 15))
+
+
+def validate_heartbeat_config(
+    interval: float = HEARTBEAT_INTERVAL, timeout: float = HEARTBEAT_TIMEOUT,
+) -> None:
+    """Fail fast on settings that would make healthy jobs look dead.
+
+    The timeout must cover at least two missed heartbeats, so one slow
+    database write doesn't get a running job recovered and run twice.
+    """
+    if interval <= 0:
+        raise ValueError(f"HEARTBEAT_INTERVAL must be > 0, got {interval}")
+    if timeout < 2 * interval:
+        raise ValueError(
+            f"HEARTBEAT_TIMEOUT ({timeout}s) must be at least 2x HEARTBEAT_INTERVAL ({interval}s)"
+        )

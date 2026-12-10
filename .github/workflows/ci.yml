@@ -75,6 +75,47 @@ jobs:
       - run: pip install -r requirements.txt
       - run: pytest app/tests/ -v --tb=short -m integration
 
+  # Runs on an EMPTY database, so it proves every downgrade() is valid SQL.
+  # It does not prove a rollback is lossless: a downgrade that drops a column
+  # drops its data. In production, roll back data-destroying migrations by
+  # restoring a backup, not by running downgrade.
+  migrations:
+    name: Migrations (upgrade / drift / rollback)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: migrations_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/migrations_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Exactly one head
+        run: test "$(alembic heads | wc -l)" -eq 1
+      - name: Upgrade empty database to head
+        run: alembic upgrade head
+      - name: Models match migrations (no drift)
+        run: alembic check
+      - name: Roll back the latest migration and re-apply it
+        run: alembic downgrade -1 && alembic upgrade head
+      - name: Full round trip (downgrade to base, upgrade to head)
+        run: alembic downgrade base && alembic upgrade head && alembic check
+
   frontend-lint:
     name: Frontend Lint
     runs-on: ubuntu-latest
@@ -116,6 +157,55 @@ jobs:
         run: docker build -t job-scheduler-api .
       - name: Build frontend image
         run: docker build -t job-scheduler-frontend ./frontend
+
+  smoke:
+    name: Smoke Test (docker compose)
+    runs-on: ubuntu-latest
+    needs: [docker-build]
+    timeout-minutes: 20
+    env:
+      SMOKE_USERNAME: ci_smoke
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install httpx
+      - name: Generate CI env file with random secrets
+        run: |
+          pg_pass=$(openssl rand -hex 16)
+          jwt=$(openssl rand -hex 32)
+          smoke_pass="Smoke-$(openssl rand -hex 8)A1"
+          echo "::add-mask::$pg_pass"
+          echo "::add-mask::$jwt"
+          echo "::add-mask::$smoke_pass"
+          sed -e "s#postgres:postgres@#postgres:${pg_pass}@#" \
+              -e "s#^JWT_SECRET_KEY=.*#JWT_SECRET_KEY=${jwt}#" \
+              .env.docker.example > .env.docker
+          echo "POSTGRES_PASSWORD=$pg_pass" >> "$GITHUB_ENV"
+          echo "SMOKE_PASSWORD=$smoke_pass" >> "$GITHUB_ENV"
+      - name: Start the stack
+        run: docker compose up -d --build
+      - name: Wait for the API to be healthy
+        run: |
+          for i in $(seq 1 90); do
+            curl -fsS http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          echo "API did not become healthy in time" >&2
+          exit 1
+      - name: Run smoke test
+        run: >
+          python scripts/smoke_test.py
+          --base-url http://localhost:8000
+          --frontend-url http://localhost:3000
+          --register --timeout 120
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 300
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
 
   security-backend:
     name: Security Scan (Python)

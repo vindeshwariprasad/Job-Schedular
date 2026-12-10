@@ -47,6 +47,16 @@ queue_processing_size = Gauge(
     "Number of jobs in processing queue",
 )
 
+queue_delayed_size = Gauge(
+    "queue_delayed_size",
+    "Jobs waiting in the delayed queues (retry backoff, circuit cooldown, rate limit)",
+)
+
+delayed_promoted_total = Counter(
+    "delayed_promoted_total",
+    "Delayed jobs moved to a ready queue once due",
+)
+
 queue_failed_size = Gauge(
     "queue_failed_size",
     "Number of jobs in failed queue",
@@ -55,6 +65,28 @@ queue_failed_size = Gauge(
 running_executions = Gauge(
     "running_executions",
     "Currently running job executions",
+)
+
+worker_heartbeat_active = Gauge(
+    "worker_heartbeat_active",
+    "Running executions this worker is currently heartbeating",
+)
+
+worker_heartbeat_failures_total = Counter(
+    "worker_heartbeat_failures_total",
+    "Heartbeat writes that failed (the heartbeat thread keeps running)",
+)
+
+worker_stale_results_total = Counter(
+    "worker_stale_results_total",
+    "Results discarded because the worker's lease was lost (job recovered elsewhere)",
+    ["outcome"],  # success | failure
+)
+
+worker_loop_errors_total = Counter(
+    "worker_loop_errors_total",
+    "Errors in the worker polling loop (loop backs off and keeps running)",
+    ["kind"],  # redis | unexpected
 )
 
 # -----------------------------
@@ -85,6 +117,29 @@ auth_redis_failures_total = Counter(
 scheduler_is_leader = Gauge(
     "scheduler_is_leader",
     "Whether this scheduler instance is the active leader (1 = leader, 0 = standby)",
+)
+
+scheduler_cycles_throttled_total = Counter(
+    "scheduler_cycles_throttled_total",
+    "Leader cycles where backpressure held back new executions (maintenance still ran)",
+)
+
+outbound_blocked_total = Counter(
+    "outbound_blocked_total",
+    "Outbound requests refused because the destination is private/internal (SSRF guard)",
+    ["source", "reason"],  # source: job | webhook
+)
+
+watchdog_recovered_total = Counter(
+    "watchdog_recovered_total",
+    "RUNNING executions whose worker stopped heartbeating, by outcome",
+    ["outcome"],  # requeued | dlq
+)
+
+scheduler_loop_errors_total = Counter(
+    "scheduler_loop_errors_total",
+    "Redis/infrastructure errors in the scheduler loop (scheduler keeps running)",
+    ["stage"],  # acquire | renew | backpressure | release
 )
 
 # -----------------------------

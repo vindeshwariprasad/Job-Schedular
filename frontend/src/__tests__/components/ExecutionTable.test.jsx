@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
 import ExecutionTable from "../../components/ExecutionTable";
 import { mockExecutions } from "../test-utils";
+import { setupUser } from "../user";
 
 describe("ExecutionTable", () => {
   it("renders all column headers", () => {
@@ -13,6 +14,7 @@ describe("ExecutionTable", () => {
     expect(screen.getByText("Attempt")).toBeInTheDocument();
     expect(screen.getByText("Started At")).toBeInTheDocument();
     expect(screen.getByText("Finished At")).toBeInTheDocument();
+    expect(screen.getByText("Result")).toBeInTheDocument();
   });
 
   it("renders execution data", () => {
@@ -73,8 +75,9 @@ describe("ExecutionTable", () => {
 
   it("shows em-dash for null trace_id", () => {
     render(<ExecutionTable executions={[mockExecutions.items[2]]} />);
-    // PENDING execution has trace_id: null
-    expect(screen.getByText("\u2014")).toBeInTheDocument();
+    // PENDING execution has trace_id: null (Trace ID is the 2nd column)
+    const traceCell = screen.getAllByRole("cell")[1];
+    expect(traceCell.textContent).toBe("\u2014");
   });
 
   it("renders copy button for each trace_id", () => {
@@ -82,5 +85,52 @@ describe("ExecutionTable", () => {
     render(<ExecutionTable executions={mockExecutions.items} />);
     const copyButtons = screen.getAllByTitle("Copy full trace ID");
     expect(copyButtons.length).toBe(3);
+  });
+
+  describe("Result column", () => {
+    const base = mockExecutions.items[0];
+
+    it("shows a dash when there is no result", () => {
+      render(<ExecutionTable executions={[{ ...base, result: null }]} />);
+      expect(screen.queryByTestId("execution-result")).not.toBeInTheDocument();
+      expect(screen.getAllByText("—").length).toBeGreaterThan(0);
+    });
+
+    it("shows a short preview and expands to the full result", async () => {
+      const user = setupUser();
+      const result = { expression: "2+3", result: 5 };
+      render(<ExecutionTable executions={[{ ...base, result }]} />);
+      const toggle = screen.getByRole("button", { name: JSON.stringify(result) });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("execution-result").textContent).toBe(JSON.stringify(result, null, 2));
+      await user.click(toggle);
+      expect(screen.queryByTestId("execution-result")).not.toBeInTheDocument();
+    });
+
+    it("truncates long previews", () => {
+      render(<ExecutionTable executions={[{ ...base, result: { body: "x".repeat(500) } }]} />);
+      const toggle = screen.getByTitle("Show full result");
+      expect(toggle.textContent.length).toBe(41);
+      expect(toggle.textContent.endsWith("…")).toBe(true);
+    });
+
+    it("renders third-party content as text, never as HTML", async () => {
+      const user = setupUser();
+      const evil = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
+      const { container } = render(
+        <ExecutionTable executions={[{ ...base, result: { status_code: 200, body: evil } }]} />,
+      );
+      await user.click(screen.getByTitle("Show full result"));
+      expect(container.querySelector("img")).toBeNull();
+      expect(container.querySelector("script")).toBeNull();
+      expect(screen.getByTestId("execution-result").textContent).toContain("<script>");
+    });
+
+    it("shows plain string results as-is", () => {
+      render(<ExecutionTable executions={[{ ...base, result: "done" }]} />);
+      expect(screen.getByRole("button", { name: "done" })).toBeInTheDocument();
+    });
   });
 });

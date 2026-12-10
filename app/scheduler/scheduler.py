@@ -16,6 +16,7 @@ from db.models.job_dependency import JobDependency
 from db.models.schedule import Schedule, ScheduleStatus
 from logging_config import get_logger
 from metrics.prometheus import sli_schedule_delay_seconds
+from queues.delay_queue import delayed_execution_ids
 from queues.redis_client import redis_client
 from services.dependency_service import check_parents_satisfied
 from services.event_service import emit_event_sync
@@ -169,22 +170,17 @@ def run_scheduler_once(db: Session, batch_size: int = 100) -> int:
 
 def recover_orphaned_executions(db: Session) -> None:
     """
-    Find PENDING/RUNNING executions that are not in any Redis queue
-    and re-enqueue them. Runs automatically as part of the scheduler loop.
+    Re-enqueue PENDING executions that are in the database but in no Redis
+    queue (e.g. lost when Redis restarted, or the enqueue after commit failed).
+    Runs automatically as part of the scheduler loop.
+
+    RUNNING executions are NOT handled here any more: the heartbeat watchdog
+    (scheduler.watchdog) recovers those based on proof of life. The old rule
+    here - "RUNNING for longer than VISIBILITY_TIMEOUT (30s)" - re-queued
+    healthy jobs that were simply long-running, so they ran twice.
     """
     cutoff = datetime.now(UTC) - timedelta(seconds=VISIBILITY_TIMEOUT)
 
-    # 1. Recover stuck RUNNING executions (started too long ago)
-    stuck_running = (
-        db.query(Execution)
-        .filter(
-            Execution.status == ExecutionStatus.RUNNING,
-            Execution.started_at < cutoff,
-        )
-        .all()
-    )
-
-    # 2. Recover orphaned PENDING executions (in DB but not in Redis)
     orphaned_pending = (
         db.query(Execution)
         .filter(
@@ -194,29 +190,11 @@ def recover_orphaned_executions(db: Session) -> None:
         .all()
     )
 
-    # Batch-load job priorities for all orphaned executions
-    all_orphans = stuck_running + orphaned_pending
-    if all_orphans:
-        job_ids = {e.job_id for e in all_orphans}
+    if orphaned_pending:
+        job_ids = {e.job_id for e in orphaned_pending}
         jobs = {j.id: j for j in db.query(Job).filter(Job.id.in_(job_ids)).all()}
     else:
         jobs = {}
-
-    for execution in stuck_running:
-        logger.warning(
-            "Recovering stuck RUNNING execution",
-            extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
-        )
-        execution.status = ExecutionStatus.PENDING
-        payload = json.dumps({
-            "execution_id": execution.execution_id,
-            "job_id": execution.job_id,
-            "trace_id": execution.trace_id,
-        })
-        redis_client.lrem(QUEUE_PROCESSING, 0, payload)
-        job = jobs.get(execution.job_id)
-        queue = queue_for_priority(job.priority if job else "MEDIUM")
-        redis_client.lpush(queue, payload)
 
     if orphaned_pending:
         # Build set of execution_ids already in Redis to avoid duplicates
@@ -231,6 +209,9 @@ def recover_orphaned_executions(db: Session) -> None:
                 queued_ids.add(json.loads(item)["execution_id"])
             except (json.JSONDecodeError, KeyError):
                 continue
+        # Jobs waiting out a retry backoff / cooldown are queued too. Without
+        # this, every retrying job looked orphaned and was run twice.
+        queued_ids |= delayed_execution_ids(redis_client)
 
         for execution in orphaned_pending:
             if execution.execution_id not in queued_ids:

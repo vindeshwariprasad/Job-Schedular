@@ -5,8 +5,9 @@ from db.models.audit_log import AuditLog
 from db.models.user import User
 from db.session import get_db
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from utils.pagination import CursorParams, cursor_params, paginate
 
 router = APIRouter(prefix="/admin/audit-log", tags=["Admin Audit"])
 
@@ -16,14 +17,13 @@ router = APIRouter(prefix="/admin/audit-log", tags=["Admin Audit"])
     summary="List audit logs",
 )
 async def list_audit_logs(
-    page: int = Query(1, ge=1),
-    size: int = Query(50, ge=1, le=100),
-    action: str | None = Query(None),
+    page_params: CursorParams = Depends(cursor_params(default_size=50)),
+    action: str | None = Query(None, max_length=50),
     user_id: int | None = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
 ):
-    """Return paginated audit log entries, newest first.
+    """Return audit log entries, newest first, using cursor pagination.
 
     Optionally filter by action type or user_id.
     """
@@ -33,39 +33,20 @@ async def list_audit_logs(
     if user_id is not None:
         filters.append(AuditLog.user_id == user_id)
 
-    count_q = select(func.count(AuditLog.id))
-    if filters:
-        count_q = count_q.where(*filters)
-    count_result = await db.execute(count_q)
-    total = count_result.scalar() or 0
-
-    query = (
-        select(AuditLog)
-        .order_by(AuditLog.created_at.desc())
-        .offset((page - 1) * size)
-        .limit(size)
+    page = await paginate(
+        db, select(AuditLog).where(*filters), AuditLog.id, resource="audit-log", params=page_params,
     )
-    if filters:
-        query = query.where(*filters)
 
-    result = await db.execute(query)
-    items = result.scalars().all()
-
-    return {
-        "items": [
-            {
-                "id": entry.id,
-                "user_id": entry.user_id,
-                "action": entry.action,
-                "resource_type": entry.resource_type,
-                "resource_id": entry.resource_id,
-                "detail": entry.detail,
-                "ip_address": entry.ip_address,
-                "created_at": entry.created_at.isoformat() if entry.created_at else None,
-            }
-            for entry in items
-        ],
-        "total": total,
-        "page": page,
-        "size": size,
-    }
+    return page.to_dict([
+        {
+            "id": entry.id,
+            "user_id": entry.user_id,
+            "action": entry.action,
+            "resource_type": entry.resource_type,
+            "resource_id": entry.resource_id,
+            "detail": entry.detail,
+            "ip_address": entry.ip_address,
+            "created_at": entry.created_at.isoformat() if entry.created_at else None,
+        }
+        for entry in page.items
+    ])

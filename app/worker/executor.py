@@ -1,28 +1,15 @@
-import math
 from urllib.parse import urlparse
 
 import httpx
 from db.models.job import Job
 from logging_config import get_logger
 from queues.redis_client import redis_client
-from simpleeval import FeatureNotAvailable, NumberTooHigh, SimpleEval
 from utils.feature_flags import is_feature_enabled
+from utils.outbound import safe_request
+from utils.safe_math import evaluate_expression
 from worker.circuit_breaker import CircuitBreaker
 
 logger = get_logger("worker.executor")
-
-# ─── Safe Math Evaluator ─────────────────────────
-MAX_EXPRESSION_LENGTH = 500
-
-_evaluator = SimpleEval()
-_evaluator.functions = {
-    "abs": abs,
-    "round": round,
-    "min": min,
-    "max": max,
-    "int": int,
-    "float": float,
-}
 
 
 def execute_job(job: Job) -> dict:
@@ -92,13 +79,15 @@ def _execute_api_call(job: Job) -> dict:
         body = {"title": f"Job {job.id} execution", "userId": 1}
 
     try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.request(
-                method=method,
-                url=url,
-                headers=request_headers,
-                json=body if body else None,
-            )
+        # Refuses private/internal destinations (BlockedDestinationError,
+        # permanent - not a circuit-breaker failure) and pins the vetted IP.
+        response = safe_request(
+            method, url,
+            source="job",
+            timeout=timeout,
+            headers=request_headers,
+            json=body if body else None,
+        )
     except (httpx.ConnectError, httpx.TimeoutException) as e:
         if circuit:
             circuit.record_failure()
@@ -157,8 +146,8 @@ def _execute_string(job: Job) -> dict:
 def _execute_math(job: Job) -> dict:
     """Evaluate a safe math expression and return the result.
 
-    Uses simpleeval for sandboxed evaluation. Supports:
-        Operators:  + - * / ** %
+    Uses utils.safe_math for sandboxed, size-bounded evaluation. Supports:
+        Operators:  + - * / // ** %
         Functions:  abs, round, min, max, int, float
 
     Expected payload:
@@ -172,24 +161,7 @@ def _execute_math(job: Job) -> dict:
     if not isinstance(expression, str) or not expression.strip():
         raise ValueError("Payload must contain a non-empty 'expression' string")
 
-    if len(expression) > MAX_EXPRESSION_LENGTH:
-        raise ValueError(
-            f"Expression exceeds maximum length of {MAX_EXPRESSION_LENGTH} characters"
-        )
-
-    try:
-        result = _evaluator.eval(expression)
-    except ZeroDivisionError:
-        raise ValueError("Division by zero is not allowed") from None
-    except FeatureNotAvailable:
-        raise ValueError("Operation not permitted in math expressions") from None
-    except NumberTooHigh:
-        raise ValueError("Result too large to compute") from None
-    except Exception as e:
-        raise ValueError(f"Failed to evaluate expression '{expression}': {e}") from e
-
-    if isinstance(result, float) and (math.isinf(result) or math.isnan(result)):
-        raise ValueError("Expression produced an invalid result (infinity or NaN)")
+    result = evaluate_expression(expression)
 
     logger.info(
         "Math evaluation completed: %s = %s",

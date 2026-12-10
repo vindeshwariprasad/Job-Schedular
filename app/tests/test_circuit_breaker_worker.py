@@ -9,6 +9,8 @@ from db.models.execution import Execution, ExecutionStatus
 from worker.circuit_breaker import CircuitOpenError
 from worker.worker import handle_failure
 
+from tests.conftest import make_delayed_due
+
 
 class TestCircuitOpenHandleFailure:
     """Tests for handle_failure when error is CircuitOpenError."""
@@ -39,10 +41,24 @@ class TestCircuitOpenHandleFailure:
         db.refresh(execution)
         assert execution.attempt == 1  # NOT incremented
         assert execution.status == ExecutionStatus.PENDING
+        assert fake_redis.zcard("queue:delayed:medium") == 1
+        make_delayed_due(fake_redis)
         assert fake_redis.llen("queue:ready:medium") == 1
 
+    def test_waits_for_circuit_cooldown_before_retrying(self, db, sample_job, fake_redis):
+        """Not an immediate re-push (which just hit the open circuit again in a hot loop)."""
+        from config import CIRCUIT_COOLDOWN_SECONDS
+
+        execution = self._make_execution(db, sample_job.id, attempt=1)
+        fake_redis.now = 1000.0
+        handle_failure(db, fake_redis, execution, sample_job, CircuitOpenError("example.com"),
+                       max_retries=3, base_delay=0)
+        assert fake_redis.llen("queue:ready:medium") == 0
+        (_, due), = fake_redis.zrange("queue:delayed:medium", 0, -1, withscores=True)
+        assert due == 1000.0 + CIRCUIT_COOLDOWN_SECONDS
+
     def test_re_enqueues_to_ready_queue(self, db, sample_job, fake_redis):
-        """CircuitOpenError should re-enqueue the execution."""
+        """CircuitOpenError should re-enqueue the execution (after the cooldown)."""
         execution = self._make_execution(db, sample_job.id, attempt=2)
 
         handle_failure(
@@ -50,6 +66,7 @@ class TestCircuitOpenHandleFailure:
             CircuitOpenError("example.com"),
             max_retries=3, base_delay=0,
         )
+        make_delayed_due(fake_redis)
 
         items = fake_redis.lrange("queue:ready:medium", 0, -1)
         assert len(items) == 1

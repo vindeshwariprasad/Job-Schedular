@@ -25,7 +25,7 @@ from metrics.prometheus import (
     canary_healthy,
     redis_up,
 )
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from queues.rate_limiter import check_rate_limit
 from queues.redis_client import redis_client
 from redis.exceptions import RedisError
@@ -175,7 +175,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 async def lifespan(app: FastAPI):
     # Auto-promote ADMIN_EMAIL user on startup
     from auth import promote_admin_on_startup
-    from db.session import AsyncSessionLocal
+    from db.session import AsyncSessionLocal, record_connection_budget_async
+
+    await record_connection_budget_async()
 
     async with AsyncSessionLocal() as session:
         await promote_admin_on_startup(session)
@@ -285,10 +287,25 @@ async def health_check():
     return checks
 
 
+def _metrics_payload() -> bytes:
+    """Prometheus exposition for this API.
+
+    Under gunicorn (production) each worker process keeps its own metrics, so
+    a scrape would see only whichever process answered. With
+    PROMETHEUS_MULTIPROC_DIR set, values are written to shared files and
+    aggregated across all live processes here.
+    """
+    if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        return generate_latest(registry)
+    return generate_latest()
+
+
 @app.get("/metrics", tags=["monitoring"])
 async def metrics():
     return Response(
-        content=generate_latest(),
+        content=_metrics_payload(),
         media_type=CONTENT_TYPE_LATEST,
     )
 
@@ -314,6 +331,7 @@ v1 = APIRouter(prefix="/api/v1")
 v1.include_router(auth.router)
 v1.include_router(jobs.router)
 v1.include_router(schedules.router)
+v1.include_router(schedules.preview_router)
 v1.include_router(worker_metrics_api.router)
 v1.include_router(admin_dlq_router)
 v1.include_router(admin_users_router)

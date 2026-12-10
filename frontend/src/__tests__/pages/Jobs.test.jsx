@@ -1,6 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { setupUser } from "../user";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "../../context/ThemeContext";
@@ -18,13 +18,18 @@ vi.mock("../../api/auth", () => ({
   },
 }));
 
+const DEFAULT_JOBS_PAGE = {
+  items: [
+    { id: 1, name: "Test Job", task_type: "api_call", rate_limit_per_min: 60, is_active: true, priority: "MEDIUM", depends_on_job_ids: [], depends_on_jobs: [] },
+  ],
+  next_cursor: null,
+  prev_cursor: null,
+  has_more: false,
+};
+
 vi.mock("../../api/jobs", () => ({
-  getJobs: vi.fn().mockResolvedValue({
-    items: [
-      { id: 1, name: "Test Job", task_type: "api_call", rate_limit_per_min: 60, is_active: true, priority: "MEDIUM", depends_on_job_ids: [], depends_on_jobs: [] },
-    ],
-    total: 1,
-  }),
+  getJobs: vi.fn(),
+  searchJobs: vi.fn().mockResolvedValue({ items: [] }),
   createJob: vi.fn().mockResolvedValue({ id: 2, name: "New Job" }),
   getJob: vi.fn(),
   deleteJob: vi.fn(),
@@ -49,6 +54,44 @@ function renderJobs() {
 }
 
 describe("Jobs Page", () => {
+  // Tests below override getJobs; restore the default page before each one.
+  beforeEach(async () => {
+    const { getJobs } = await import("../../api/jobs");
+    getJobs.mockReset();
+    getJobs.mockResolvedValue(DEFAULT_JOBS_PAGE);
+  });
+
+  it("first load requests the first page and hides pagination for a single page", async () => {
+    const { getJobs } = await import("../../api/jobs");
+    renderJobs();
+    expect(await screen.findByText("Test Job")).toBeInTheDocument();
+    expect(getJobs).toHaveBeenCalledWith({ cursor: null, direction: "next", size: 20 });
+    expect(screen.queryByRole("navigation", { name: "Pagination" })).not.toBeInTheDocument();
+  });
+
+  it("Next and Previous move through pages using the cursors", async () => {
+    const { getJobs } = await import("../../api/jobs");
+    const job = (id, name) => ({ id, name, task_type: "math", rate_limit_per_min: 60, is_active: true,
+                                 priority: "MEDIUM", depends_on_job_ids: [], depends_on_jobs: [] });
+    getJobs.mockImplementation(({ cursor, direction }) =>
+      Promise.resolve(
+        cursor && direction === "next"
+          ? { items: [job(1, "Older Job")], next_cursor: null, prev_cursor: "p2", has_more: false }
+          : { items: [job(2, "Newer Job")], next_cursor: "n1", prev_cursor: null, has_more: true },
+      ),
+    );
+    const user = setupUser();
+    renderJobs();
+
+    await user.click(await screen.findByText("Next"));
+    expect(await screen.findByText("Older Job")).toBeInTheDocument();
+    expect(screen.getByText(/Page 2/)).toBeInTheDocument();
+
+    await user.click(screen.getByText("Previous"));
+    expect(await screen.findByText("Newer Job")).toBeInTheDocument();
+    expect(getJobs).toHaveBeenLastCalledWith({ cursor: "p2", direction: "prev", size: 20 });
+  });
+
   it("renders page title", async () => {
     renderJobs();
     expect(screen.getByText("Jobs")).toBeInTheDocument();
@@ -74,7 +117,7 @@ describe("Jobs Page", () => {
   });
 
   it("shows string manipulation field when selected", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderJobs();
 
     const taskSelect = screen.getAllByRole("combobox")[0];
@@ -84,7 +127,7 @@ describe("Jobs Page", () => {
   });
 
   it("shows math field when selected", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     renderJobs();
 
     const taskSelect = screen.getAllByRole("combobox")[0];
@@ -128,7 +171,7 @@ describe("Jobs Page", () => {
 
   it("allows filling and submitting the create form", async () => {
     const { createJob } = await import("../../api/jobs");
-    const user = userEvent.setup();
+    const user = setupUser();
     renderJobs();
 
     await user.type(screen.getByPlaceholderText("Job name"), "New API Job");

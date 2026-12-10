@@ -1,8 +1,9 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { getDLQ } from "../api/dlq";
 import DLQTable from "../components/DLQTable";
-import Pagination from "../components/Pagination";
+import CursorPagination from "../components/CursorPagination";
+import { useCursorPagination } from "../hooks/useCursorPagination";
+import { useUserStats } from "../hooks/useUserStats";
 
 const PAGE_SIZE = 20;
 
@@ -36,25 +37,32 @@ function SkeletonTable() {
 }
 
 export default function DLQ() {
-  const [page, setPage] = useState(1);
+  const pagination = useCursorPagination();
+  const { cursor, direction } = pagination;
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["dlq", page],
-    queryFn: () => getDLQ(page, PAGE_SIZE),
+  const { data, isLoading, isFetching } = useQuery({
+    queryKey: ["dlq", cursor, direction],
+    queryFn: () => getDLQ({ cursor, direction, size: PAGE_SIZE }),
     refetchInterval: 10000,
+    placeholderData: keepPreviousData,
   });
+  // The list no longer returns a total (counting every row on each page load
+  // is what cursor pagination avoids); the DLQ total comes from user-stats.
+  const { data: userStats } = useUserStats();
 
   const entries = data?.items || [];
-  const totalFailed = data?.total ?? 0;
-  const uniqueJobs = new Set(entries.map((e) => e.job_id)).size;
-  const mostRecent =
-    entries.length > 0
-      ? new Date(
-          entries.reduce((latest, e) =>
-            new Date(e.failed_at) > new Date(latest.failed_at) ? e : latest
-          ).failed_at
-        ).toLocaleString()
+  // All three stats describe the whole DLQ (from user-stats), not the page on
+  // screen; previously "Jobs Affected" and "Latest Failure" were computed from
+  // the current page of 20 entries only.
+  const totalFailed = userStats?.dlq ?? "—";
+  const uniqueJobs = userStats?.dlq_jobs_affected ?? "—";
+  // "—" while stats load; "None" (rendered below) only when the DLQ is empty.
+  let mostRecent = "—";
+  if (userStats) {
+    mostRecent = userStats.dlq_latest_failure
+      ? new Date(userStats.dlq_latest_failure).toLocaleString()
       : null;
+  }
 
   return (
     <div className="space-y-6">
@@ -105,12 +113,7 @@ export default function DLQ() {
       ) : (
         <>
           <DLQTable entries={entries} />
-          <Pagination
-            page={page}
-            size={PAGE_SIZE}
-            total={totalFailed}
-            onPageChange={setPage}
-          />
+          <CursorPagination page={data} pagination={pagination} isFetching={isFetching} />
         </>
       )}
     </div>

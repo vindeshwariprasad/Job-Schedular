@@ -146,6 +146,9 @@ describe("EventTimeline", () => {
         { id: 7, event_type: "BLOCKED", metadata: null, created_at: null },
         { id: 8, event_type: "DLQ", metadata: null, created_at: null },
         { id: 9, event_type: "REPLAYED", metadata: null, created_at: null },
+        { id: 10, event_type: "RECOVERED", metadata: null, created_at: null },
+        { id: 11, event_type: "WEBHOOK_SENT", metadata: null, created_at: null },
+        { id: 12, event_type: "WEBHOOK_FAILED", metadata: null, created_at: null },
       ],
     };
 
@@ -165,6 +168,10 @@ describe("EventTimeline", () => {
     expect(screen.getByText("Blocked")).toBeInTheDocument();
     expect(screen.getByText("Dead Letter Queue")).toBeInTheDocument();
     expect(screen.getByText("Replayed")).toBeInTheDocument();
+    expect(screen.getByText("Recovered (worker lost)")).toBeInTheDocument();
+    expect(screen.getByText("Webhook delivered")).toBeInTheDocument();
+    expect(screen.getByText("Webhook failed")).toBeInTheDocument();
+    expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
   });
 
   it("hides details button for events without metadata", () => {

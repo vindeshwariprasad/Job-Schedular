@@ -1,24 +1,31 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import signal
+import socket
 import sys
 import threading
 import time
 import types
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from config import (
     BASE_RETRY_DELAY,
     CANARY_FAILURE_THRESHOLD,
+    CIRCUIT_COOLDOWN_SECONDS,
     CIRCUIT_MAX_OPEN_RETRIES,
+    HEARTBEAT_INTERVAL,
     JOB_EXECUTION_TIMEOUT,
     MAX_RETRIES,
     MAX_WORKERS,
     RATE_LIMIT_WINDOW,
     WORKER_POLL_TIMEOUT,
+    validate_heartbeat_config,
 )
 from constants import (
     QUEUE_FAILED,
@@ -26,9 +33,7 @@ from constants import (
     QUEUE_READY_HIGH,
     QUEUE_READY_LOW,
     QUEUE_READY_MEDIUM,
-    queue_for_priority,
 )
-from db.models.dead_letter import DeadLetterJob
 from db.models.execution import Execution, ExecutionStatus
 from db.models.job import Job
 from db.models.retry_policy import RetryPolicy
@@ -39,49 +44,64 @@ from metrics.prometheus import (
     canary_healthy,
     canary_latency_seconds,
     canary_success_total,
-    job_dlq_total,
     job_execution_duration,
     job_executions_total,
-    job_failure_total,
     job_retry_total,
     job_success_total,
+    queue_delayed_size,
     queue_failed_size,
     queue_processing_size,
     queue_ready_priority_size,
     queue_ready_size,
     running_executions,
+    worker_loop_errors_total,
+    worker_stale_results_total,
 )
+from queues.delay_queue import delayed_sizes, schedule_delayed
 from queues.rate_limiter import is_rate_limited
 from queues.redis_client import redis_client
 from redis import Redis
+from redis.exceptions import RedisError
 from services.event_service import emit_event_sync
+from services.execution_lifecycle import move_to_dlq, publish_execution_update, queue_payload
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+from utils.outbound import BlockedDestinationError
+from utils.results import serialize_result
 from worker.circuit_breaker import CircuitOpenError
 from worker.executor import execute_job
+from worker.heartbeat import HeartbeatManager
 
 logger = get_logger("worker")
 
 PUBSUB_CHANNEL = "execution:updates"
 CANARY_STATUS_KEY = "canary:status"
 
+# Unique per worker process (and per restart): recorded on every execution it
+# runs, and used to scope heartbeats to rows this process actually owns.
+WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
-def _publish_update(redis: Redis, execution: Execution, job: Job) -> None:
-    """Publish an execution status change to Redis pub/sub for WebSocket broadcast."""
-    message = json.dumps({
-        "execution_id": execution.execution_id,
-        "job_id": execution.job_id,
-        "user_id": job.user_id,
-        "status": execution.status.value if hasattr(execution.status, "value") else str(execution.status),
-        "attempt": execution.attempt,
-        "started_at": execution.started_at.isoformat() if execution.started_at else None,
-        "finished_at": execution.finished_at.isoformat() if execution.finished_at else None,
-        "error": execution.error,
-        "trace_id": execution.trace_id,
-    })
+# Set by worker_loop(); None when process_execution is called directly (tests,
+# scripts), in which case heartbeating is simply skipped.
+_heartbeat: HeartbeatManager | None = None
+
+
+@contextmanager
+def _heartbeating(execution_id: str):
+    """Heartbeat *execution_id* for the duration of the block."""
+    hb = _heartbeat
+    if hb is not None:
+        hb.register(execution_id)
     try:
-        redis.publish(PUBSUB_CHANNEL, message)
-    except Exception as e:
-        logger.error("Failed to publish execution update: %s", e)
+        yield
+    finally:
+        if hb is not None:
+            hb.unregister(execution_id)
+
+
+# Publishing lives in services.execution_lifecycle (shared with the watchdog);
+# kept under this name for existing callers.
+_publish_update = publish_execution_update
 
 # ----------------------------
 # Canary processing (no DB)
@@ -174,6 +194,7 @@ def update_queue_metrics(redis: Redis) -> None:
 
     queue_processing_size.set(redis.llen(QUEUE_PROCESSING))
     queue_failed_size.set(redis.llen(QUEUE_FAILED))
+    queue_delayed_size.set(sum(delayed_sizes(redis).values()))
 
 
 # ----------------------------
@@ -241,15 +262,56 @@ def handle_task(task: str | bytes) -> None:
 # ----------------------------
 # Worker main loop
 # ----------------------------
+# Idle polling: start fast so a job arriving shortly after the previous one
+# is picked up quickly, then back off to WORKER_POLL_TIMEOUT to keep Redis
+# load negligible when the system is quiet.
+IDLE_POLL_MIN = 0.1
+# Redis outage: back off exponentially up to this cap instead of crashing.
+REDIS_BACKOFF_MIN = 1.0
+REDIS_BACKOFF_MAX = 30.0
+
+
+def _claim_next_task(redis: Redis) -> str | None:
+    """Claim one task without blocking.
+
+    Tries the ready queues in weighted priority order and atomically moves
+    the first available task into the processing list (RPOPLPUSH), so a
+    crash after claiming never loses it. Returns None if every queue is empty.
+
+    Must not block: BRPOPLPUSH with timeout=0 waits *forever* on one queue,
+    starving the other priorities, and with redis-py's socket timeout it
+    raises after a few seconds and killed the worker process.
+    """
+    for queue in _pick_queue_order():
+        task = redis.rpoplpush(queue, QUEUE_PROCESSING)
+        if task:
+            return task
+    return None
+
+
+def _sleep_unless_shutdown(seconds: float) -> None:
+    """Sleep in short slices so SIGTERM is honoured promptly during backoff."""
+    deadline = time.monotonic() + seconds
+    while not SHUTDOWN:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.1))
+
+
 def worker_loop(redis: Redis) -> None:
+    global _heartbeat
+    validate_heartbeat_config()
     executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     futures: list[Future[None]] = []
+    idle_sleep = IDLE_POLL_MIN
+    error_backoff = 0.0
 
-    logger.info("Worker started with %d concurrent threads", MAX_WORKERS)
+    _heartbeat = HeartbeatManager(WORKER_ID, HEARTBEAT_INTERVAL, SessionLocal)
+    _heartbeat.start()
+    logger.info("Worker %s started with %d concurrent threads", WORKER_ID, MAX_WORKERS)
 
     while not SHUTDOWN:
-        update_queue_metrics(redis)
-
         # Clean up completed futures
         futures = [f for f in futures if not f.done()]
 
@@ -258,28 +320,105 @@ def worker_loop(redis: Redis) -> None:
             time.sleep(0.1)
             continue
 
-        # Try queues in weighted priority order (non-blocking)
-        task = None
-        for queue in _pick_queue_order():
-            task = redis.brpoplpush(
-                queue,
-                QUEUE_PROCESSING,
-                timeout=0,
-            )
-            if task:
-                break
-
-        if not task:
-            time.sleep(WORKER_POLL_TIMEOUT)
+        try:
+            update_queue_metrics(redis)
+            task = _claim_next_task(redis)
+        except RedisError as e:
+            error_backoff = min(max(error_backoff * 2, REDIS_BACKOFF_MIN), REDIS_BACKOFF_MAX)
+            worker_loop_errors_total.labels(kind="redis").inc()
+            logger.error("Redis unavailable in worker loop: %s; retrying in %.0fs", e, error_backoff)
+            _sleep_unless_shutdown(error_backoff)
+            continue
+        except Exception:
+            # Never let an unexpected error kill the worker process.
+            error_backoff = min(max(error_backoff * 2, REDIS_BACKOFF_MIN), REDIS_BACKOFF_MAX)
+            worker_loop_errors_total.labels(kind="unexpected").inc()
+            logger.exception("Unexpected error in worker loop; retrying in %.0fs", error_backoff)
+            _sleep_unless_shutdown(error_backoff)
             continue
 
+        if error_backoff:
+            logger.info("Worker loop recovered")
+            error_backoff = 0.0
+
+        if not task:
+            _sleep_unless_shutdown(idle_sleep)
+            idle_sleep = min(idle_sleep * 2, WORKER_POLL_TIMEOUT)
+            continue
+
+        idle_sleep = IDLE_POLL_MIN
         future = executor.submit(handle_task, task)
         futures.append(future)
 
-    # Graceful shutdown: wait for in-flight tasks to finish
+    # Graceful shutdown: wait for in-flight tasks to finish. The heartbeat
+    # keeps running until they do, so the watchdog never mistakes a job that
+    # is finishing during shutdown for an orphan.
     logger.info("Waiting for in-flight tasks to complete...")
     executor.shutdown(wait=True)
+    _heartbeat.stop()
+    _heartbeat = None  # no stale manager left behind once the loop has ended
     logger.info("Worker shut down cleanly")
+
+
+# ----------------------------
+# Delayed re-queue
+# ----------------------------
+RATE_LIMIT_RETRY_MIN = 1.0
+RATE_LIMIT_RETRY_MAX = 2.0
+
+
+def _requeue_after(redis: Redis, execution: Execution, job: Job, delay: float, reason: str) -> None:
+    """Make a PENDING execution runnable again after *delay* seconds.
+
+    Called after the PENDING status is committed. If Redis is unavailable the
+    job is not lost: orphan recovery re-enqueues PENDING rows that are in no
+    queue. (Raising here would make handle_task re-push the message at once,
+    skipping the delay.)
+    """
+    try:
+        schedule_delayed(redis, job.priority, queue_payload(execution), delay)
+    except Exception as e:
+        logger.error(
+            "Could not schedule %s for %s (orphan recovery will re-enqueue it): %s",
+            reason, execution.execution_id, e,
+            extra={"execution_id": execution.execution_id, "job_id": execution.job_id},
+        )
+
+
+# ----------------------------
+# Lease fencing
+# ----------------------------
+def _owns_lease(db: Session, execution: Execution, lease: str) -> bool:
+    """True if this run may still record its result.
+
+    Re-reads the row with a row lock (FOR UPDATE), held until the caller's
+    commit: the watchdog claims rows with SKIP LOCKED, so it cannot recover
+    the job between this check and the result being written.
+    """
+    current = (
+        db.query(Execution)
+        .filter(Execution.id == execution.id)
+        .with_for_update()
+        .populate_existing()  # fresh values, not the copy loaded at job start
+        .one_or_none()
+    )
+    return (
+        current is not None
+        and current.status == ExecutionStatus.RUNNING
+        and current.lease_token == lease
+    )
+
+
+def _discard_stale_result(db: Session, execution: Execution, outcome: str) -> None:
+    """Drop the outcome of a run that lost its lease (presumed dead and replaced)."""
+    db.rollback()  # releases the row lock; nothing of this run is written
+    worker_stale_results_total.labels(outcome=outcome).inc()
+    running_executions.dec()
+    logger.warning(
+        "Discarding stale %s: this run lost its lease (the job was recovered and re-queued)",
+        outcome,
+        extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "worker_id": WORKER_ID},
+    )
 
 
 # ----------------------------
@@ -329,24 +468,30 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
         limit=job.rate_limit_per_min,
         window_seconds=RATE_LIMIT_WINDOW,
     ):
+        # Jittered short wait instead of an immediate re-push (which spun the
+        # job through the queue as fast as workers could poll it).
+        delay = random.uniform(RATE_LIMIT_RETRY_MIN, RATE_LIMIT_RETRY_MAX)
         execution.status = ExecutionStatus.PENDING
-        emit_event_sync(db, execution.execution_id, "RATE_LIMITED", {"job_id": job.id}, redis)
+        emit_event_sync(db, execution.execution_id, "RATE_LIMITED",
+                        {"job_id": job.id, "retry_in_seconds": round(delay, 2)}, redis)
         db.commit()
 
-        redis.lpush(
-            queue_for_priority(job.priority),
-            json.dumps({
-                "execution_id": execution.execution_id,
-                "job_id": job.id,
-                "trace_id": trace_id,
-            }),
-        )
+        _requeue_after(redis, execution, job, delay, reason="rate_limited")
         running_executions.dec()
         return
 
-    # Mark RUNNING (only after rate-limit passes)
+    # Mark RUNNING (only after rate-limit passes). Ownership + first
+    # heartbeat are written in the same commit, so the watchdog never sees a
+    # RUNNING row without an owner (heartbeat uses the DB clock).
     execution.status = ExecutionStatus.RUNNING
     execution.started_at = datetime.now(UTC)
+    execution.worker_id = WORKER_ID
+    execution.heartbeat_at = func.now()
+    # Unique per run. Results may only be recorded while this token is still
+    # the row's token (see _owns_lease): if the watchdog recovered the job
+    # meanwhile, this run's outcome is stale and is discarded.
+    lease = str(uuid.uuid4())
+    execution.lease_token = lease
     emit_event_sync(db, execution.execution_id, "STARTED", {"job_id": job.id, "attempt": execution.attempt}, redis)
     db.commit()
     _publish_update(redis, execution, job)
@@ -380,8 +525,12 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
                 error_container["value"] = exc
 
         thread = threading.Thread(target=_run, daemon=True)
-        thread.start()
-        thread.join(timeout=timeout)
+        # Heartbeat only while the job actually runs: once the join returns
+        # (finished or timed out) the job stops heartbeating, so a hung job
+        # thread can't keep its row looking alive.
+        with _heartbeating(execution.execution_id):
+            thread.start()
+            thread.join(timeout=timeout)
 
         if thread.is_alive():
             raise TimeoutError(
@@ -399,14 +548,20 @@ def process_execution(db: Session, redis: Redis, execution_id: str, trace_id: st
             e,
             max_retries,
             base_delay,
+            lease=lease,
         )
         return
 
     # ----------------------------
-    # SUCCESS
+    # SUCCESS (only if we still own the run)
     # ----------------------------
+    if not _owns_lease(db, execution, lease):
+        _discard_stale_result(db, execution, "success")
+        return
     execution.status = ExecutionStatus.SUCCESS
     execution.finished_at = datetime.now(UTC)
+    execution.result = serialize_result(result_container.get("value"))  # same commit as SUCCESS
+    execution.lease_token = None  # run finished; retire the lease
     emit_event_sync(db, execution.execution_id, "SUCCEEDED", {"job_id": job.id, "duration": round(time.time() - start_time, 3)}, redis)
     db.commit()
     _publish_update(redis, execution, job)
@@ -456,8 +611,16 @@ def handle_failure(
     error: Exception,
     max_retries: int,
     base_delay: int,
+    lease: str | None = None,
 ) -> None:
-    target_queue = queue_for_priority(job.priority)
+    # Fencing: a run whose lease was lost must not retry, re-queue or
+    # dead-letter the job - the watchdog already handed it to another run.
+    # (lease is None only for direct calls that never took a lease.)
+    if lease is not None and not _owns_lease(db, execution, lease):
+        _discard_stale_result(db, execution, "failure")
+        return
+
+    execution.lease_token = None  # this run is over, whatever happens next
 
     # ----------------------------
     # Circuit breaker open — re-enqueue without consuming retry budget
@@ -475,59 +638,44 @@ def handle_failure(
         if circuit_retries > CIRCUIT_MAX_OPEN_RETRIES:
             # Exhausted circuit-open retries — send to DLQ
             execution.attempt += 1
-            execution.error = f"Circuit open for {error.endpoint} after {circuit_retries} attempts"
-            execution.status = ExecutionStatus.FAILED
-            emit_event_sync(db, execution.execution_id, "FAILED", {"error": execution.error, "reason": "circuit_open_exhausted"}, redis)
-            emit_event_sync(db, execution.execution_id, "DLQ", {"reason": "circuit_open_exhausted"}, redis)
-            db.commit()
-            _publish_update(redis, execution, job)
-
-            dlq = DeadLetterJob(
-                job_id=execution.job_id,
-                execution_id=execution.execution_id,
-                payload={
-                    "job_id": execution.job_id,
-                    "execution_id": execution.execution_id,
-                },
-                error=execution.error,
+            move_to_dlq(
+                db, redis, execution, job,
+                error=f"Circuit open for {error.endpoint} after {circuit_retries} attempts",
+                reason="circuit_open_exhausted",
+                extra={"circuit_retries": circuit_retries},
             )
-            db.add(dlq)
-            db.commit()
-            redis.lpush(QUEUE_FAILED, execution.execution_id)
-
-            job_failure_total.inc()
-            job_dlq_total.inc()
             running_executions.dec()
-
-            logger.warning(
-                "Execution moved to DLQ: circuit open after %d retries",
-                circuit_retries,
-                extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
-            )
             return
 
-        # Re-enqueue without incrementing attempt
+        # Re-enqueue without incrementing attempt, once the circuit may have
+        # cooled down (an immediate re-push just hit the open circuit again).
         execution.error = f"Circuit open for {error.endpoint} (circuit_retries={circuit_retries})"
         execution.status = ExecutionStatus.PENDING
-        emit_event_sync(db, execution.execution_id, "RETRYING", {"reason": "circuit_open", "circuit_retry": circuit_retries}, redis)
+        emit_event_sync(db, execution.execution_id, "RETRYING",
+                        {"reason": "circuit_open", "circuit_retry": circuit_retries,
+                         "retry_in_seconds": CIRCUIT_COOLDOWN_SECONDS}, redis)
         db.commit()
         _publish_update(redis, execution, job)
         running_executions.dec()
 
         logger.info(
-            "Circuit open, re-enqueuing (circuit_retry %d/%d)",
-            circuit_retries, CIRCUIT_MAX_OPEN_RETRIES,
+            "Circuit open, retrying in %ss (circuit_retry %d/%d)",
+            CIRCUIT_COOLDOWN_SECONDS, circuit_retries, CIRCUIT_MAX_OPEN_RETRIES,
             extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
         )
+        _requeue_after(redis, execution, job, CIRCUIT_COOLDOWN_SECONDS, reason="circuit_open")
+        return
 
-        redis.lpush(
-            target_queue,
-            json.dumps({
-                "execution_id": execution.execution_id,
-                "job_id": execution.job_id,
-                "trace_id": execution.trace_id,
-            }),
+    # Destination refused by the SSRF guard: permanent, retrying can't help.
+    if isinstance(error, BlockedDestinationError):
+        execution.attempt += 1
+        move_to_dlq(
+            db, redis, execution, job,
+            error=str(error),
+            reason="blocked_destination",
+            extra={"block_reason": error.reason},
         )
+        running_executions.dec()
         return
 
     execution.attempt += 1
@@ -535,68 +683,31 @@ def handle_failure(
 
     # FINAL FAILURE -> DLQ
     if execution.attempt > max_retries:
-        execution.status = ExecutionStatus.FAILED
-        emit_event_sync(db, execution.execution_id, "FAILED", {"error": str(error), "attempt": execution.attempt}, redis)
-        emit_event_sync(db, execution.execution_id, "DLQ", {"reason": "max_retries_exhausted", "max_retries": max_retries}, redis)
-        db.commit()
-        _publish_update(redis, execution, job)
-
-        dlq = DeadLetterJob(
-            job_id=execution.job_id,
-            execution_id=execution.execution_id,
-            payload={
-                "job_id": execution.job_id,
-                "execution_id": execution.execution_id,
-            },
+        move_to_dlq(
+            db, redis, execution, job,
             error=str(error),
+            reason="max_retries_exhausted",
+            extra={"max_retries": max_retries},
         )
-
-        db.add(dlq)
-        db.commit()
-
-        redis.lpush(QUEUE_FAILED, execution.execution_id)
-
-        job_failure_total.inc()
-        job_dlq_total.inc()
         running_executions.dec()
-
-        logger.warning(
-            "Execution moved to DLQ after %d attempts: %s",
-            execution.attempt, str(error),
-            extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
-        )
-
-        # Webhook delivery (DLQ)
-        try:
-            from services.webhook_service import create_webhook_delivery
-            create_webhook_delivery(db, job, execution)
-            db.commit()
-        except Exception as e:
-            logger.error("Webhook creation error: %s", e, extra={"execution_id": execution.execution_id})
-
         return
 
-    # RETRY
+    # RETRY with exponential backoff, waiting in the delayed queue (the
+    # worker thread is free immediately; the job is visible to orphan
+    # recovery as "queued", so it is never run twice).
+    delay = base_delay * (2 ** (execution.attempt - 1))
     logger.warning(
-        "Execution failed (attempt %d/%d): %s",
-        execution.attempt, max_retries, str(error),
+        "Execution failed (attempt %d/%d), retrying in %ss: %s",
+        execution.attempt, max_retries, delay, str(error),
         extra={"execution_id": execution.execution_id, "job_id": execution.job_id, "trace_id": execution.trace_id},
     )
     execution.status = ExecutionStatus.PENDING
-    emit_event_sync(db, execution.execution_id, "RETRYING", {"error": str(error), "attempt": execution.attempt, "max_retries": max_retries}, redis)
+    emit_event_sync(db, execution.execution_id, "RETRYING",
+                    {"error": str(error), "attempt": execution.attempt, "max_retries": max_retries,
+                     "retry_in_seconds": delay}, redis)
     db.commit()
     _publish_update(redis, execution, job)
 
     job_retry_total.inc()
     running_executions.dec()
-
-    time.sleep(base_delay * (2 ** (execution.attempt - 1)))
-
-    redis.lpush(
-        target_queue,
-        json.dumps({
-            "execution_id": execution.execution_id,
-            "job_id": execution.job_id,
-            "trace_id": execution.trace_id,
-        }),
-    )
+    _requeue_after(redis, execution, job, delay, reason="retry")
