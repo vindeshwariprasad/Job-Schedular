@@ -1,7 +1,7 @@
 # Lock for INDIRECT dependencies (Python 3.13 / Linux), so CI, Docker and local
 # dev resolve exactly the same packages. Direct dependencies are pinned only in
-# requirements.txt (that's the file Dependabot updates); never list them here,
-# or a Dependabot bump would conflict with the old pin.
+# requirements.txt; never list them here, or bumping a pin there would
+# conflict with an old pin here.
 #
 # Install:     pip install -r requirements.txt -c constraints.txt
 # Regenerate:  in a clean Linux Python 3.13 env, pip install -r requirements.txt,

@@ -1,7 +1,8 @@
 # Exact versions: CI, Docker and local dev must test the same code.
 # Full lock (incl. indirect deps): constraints.txt - install with
 #   pip install -r requirements.txt -c constraints.txt
-# Upgrades arrive as Dependabot PRs and must pass CI before merging.
+# Upgrades are deliberate: bump a pin (and constraints.txt if needed), run the
+# full test suite + smoke test, then commit.
 fastapi==0.166.0
 uvicorn==0.56.0
 # Production API process manager (multiprocess-safe Prometheus metrics)
