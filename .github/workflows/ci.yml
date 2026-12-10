@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install ruff
+      - run: pip install "$(grep -E '^ruff==' requirements.txt)"  # same pin as requirements.txt
       - run: ruff check app/
 
   backend-test:
@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -c constraints.txt
       - run: pytest app/tests/ -v --tb=short -m "not integration"
 
   integration-test:
@@ -72,7 +72,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -c constraints.txt
       - run: pytest app/tests/ -v --tb=short -m integration
 
   # Runs on an EMPTY database, so it proves every downgrade() is valid SQL.
@@ -104,7 +104,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -c constraints.txt
       - name: Exactly one head
         run: test "$(alembic heads | wc -l)" -eq 1
       - name: Upgrade empty database to head
@@ -170,7 +170,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install httpx
+      - run: pip install "$(grep -E '^httpx==' requirements.txt)"  # same pin as requirements.txt
       - name: Generate CI env file with random secrets
         run: |
           pg_pass=$(openssl rand -hex 16)
@@ -215,7 +215,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install bandit
+      - run: pip install "$(grep -E '^bandit==' requirements.txt)"  # same pin as requirements.txt
       - run: bandit -r app/ -c pyproject.toml
 
   security-frontend:

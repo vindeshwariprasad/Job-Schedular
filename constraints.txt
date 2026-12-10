@@ -1,0 +1,71 @@
+# Lock for INDIRECT dependencies (Python 3.13 / Linux), so CI, Docker and local
+# dev resolve exactly the same packages. Direct dependencies are pinned only in
+# requirements.txt (that's the file Dependabot updates); never list them here,
+# or a Dependabot bump would conflict with the old pin.
+#
+# Install:     pip install -r requirements.txt -c constraints.txt
+# Regenerate:  in a clean Linux Python 3.13 env, pip install -r requirements.txt,
+#              then pip freeze, minus the packages listed in requirements.txt.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+bcrypt==5.1.0
+bidict==0.24.1
+blinker==1.9.0
+brotli==1.2.1
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+click==8.5.1
+ConfigArgParse==1.10.2
+coverage==7.18.0
+cryptography==51.0.1
+dnspython==2.9.2
+ecdsa==0.19.2
+flask-cors==6.0.5
+Flask-Login==0.6.3
+Flask==3.1.3
+gevent==26.9.0
+geventhttpclient==2.6.2
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+idna==3.21
+iniconfig==2.3.1
+itsdangerous==2.2.0
+Jinja2==3.1.6
+Mako==1.4.3
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+msgpack==1.2.4
+opentelemetry-api==1.46.1
+packaging==26.4
+pluggy==1.7.0
+psutil==7.2.2
+pyasn1==0.6.5
+pycparser==3.12
+pydantic_core==2.50.5
+Pygments==2.21.0
+python-dateutil==4.0.0
+python-engineio==4.15.2
+python-socketio==5.19.0
+PyYAML==6.0.4
+pyzmq==27.3.0
+requests==2.34.2
+rich==15.0.0
+rsa==4.9.1
+simple-websocket==1.1.0
+six==1.17.0
+sortedcontainers==2.4.0
+starlette==1.10.0
+stevedore==5.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0
+websocket-client==1.9.2
+Werkzeug==3.1.9
+wsproto==1.3.2
+zope.event==6.2
+zope.interface==8.7
