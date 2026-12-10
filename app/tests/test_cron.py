@@ -179,10 +179,12 @@ class TestNeverFires:
         (run,) = validate_cron("0 0 13 * fri", start=START).next_runs
         assert run == datetime(2026, 1, 2, tzinfo=UTC)
 
-    def test_impossible_day_with_weekday_is_rejected(self):
-        # croniter treats an impossible day-of-month as fatal even with a weekday.
-        # Rejecting is the safe outcome: the user's intent is ambiguous.
-        assert "never fires" in _error("0 0 30 2 mon").message
+    def test_impossible_day_with_weekday_still_fires_on_the_weekday(self):
+        # Standard cron ORs day-of-month and day-of-week, so "Feb 30th OR any
+        # Monday in February" fires every Monday in February. (croniter < 7
+        # wrongly reported "never fires" here; 7.0 follows the standard.)
+        runs = validate_cron("0 0 30 2 mon", start=START, count=3).next_runs
+        assert runs == [datetime(2026, 2, d, tzinfo=UTC) for d in (2, 9, 16)]
 
 
 class TestNextRunTimes:
